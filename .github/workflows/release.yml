@@ -13,7 +13,7 @@ permissions:
 
 jobs:
   release:
-    uses: NathanielInman/bar-anchor/.github/workflows/release.yml@v0.4.1
+    uses: Lamproom/bar-anchor/.github/workflows/release.yml@v0.4.1
     permissions:
       contents: write
     with:
@@ -24,7 +24,7 @@ jobs:
       apt-packages: libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev
       cache: false
 
-  # `gh attestation verify <file> --repo NathanielInman/logbook` shows that a
+  # `gh attestation verify <file> --repo Lamproom/logbook` shows that a
   # tarball was built here, from this tag.
   attest:
     needs: release

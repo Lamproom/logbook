@@ -3,7 +3,7 @@
 # hero), so a change here reaches that README on its next build.
 
 name = "Logbook"
-repo = "https://github.com/NathanielInman/logbook"
+repo = "https://github.com/Lamproom/logbook"
 language = "Rust"
 # Its module in packages/waybar/.config/waybar/config.jsonc.
 module = "custom/logbook"
@@ -28,7 +28,7 @@ stow = ""
 # Install from a clean Arch machine, run in order.
 install = [
   "sudo pacman -S --needed gtk4 gtk4-layer-shell pipewire clang wf-recorder slurp ffmpeg wl-clipboard",
-  "git clone https://github.com/NathanielInman/logbook.git ~/Sites/logbook",
+  "git clone https://github.com/Lamproom/logbook.git ~/Sites/logbook",
   "cd ~/Sites/logbook && cargo build --release",
   "install -Dm755 target/release/logbook target/release/logbook-board -t ~/.local/bin/",
   "logbook setup --systemd   # the Switchyard task and the user service",

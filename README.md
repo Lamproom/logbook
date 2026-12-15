@@ -15,16 +15,16 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/NathanielInman/logbook/actions/workflows/ci.yml"><img src="https://github.com/NathanielInman/logbook/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
-  <a href="https://github.com/NathanielInman/logbook/releases/latest"><img src="https://img.shields.io/github/v/release/NathanielInman/logbook?color=88c0d0&amp;label=release" alt="Latest release"></a>
+  <a href="https://github.com/Lamproom/logbook/actions/workflows/ci.yml"><img src="https://github.com/Lamproom/logbook/actions/workflows/ci.yml/badge.svg" alt="CI"></a>
+  <a href="https://github.com/Lamproom/logbook/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/logbook?color=88c0d0&amp;label=release" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/status-early%20(0.5)-ebcb8b" alt="Early, version 0.5">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
 
-Logbook sits next to [Switchyard](https://github.com/NathanielInman/switchyard),
-[Roundhouse](https://github.com/NathanielInman/roundhouse) and
-[Tannoy](https://github.com/NathanielInman/tannoy) in my bar. Switchyard
+Logbook sits next to [Switchyard](https://github.com/Lamproom/switchyard),
+[Roundhouse](https://github.com/Lamproom/roundhouse) and
+[Tannoy](https://github.com/Lamproom/tannoy) in my bar. Switchyard
 dispatches the work, Roundhouse says whether the machine is fit to run it,
 Tannoy says what's playing, and Logbook keeps the record of what was said.
 
@@ -117,14 +117,14 @@ take `--json`.
 
 Logbook is at 0.5 and runs on Linux with Wayland and PipeWire; Hyprland gets
 the exact-icon anchoring. Grab a tarball from the
-[releases](https://github.com/NathanielInman/logbook/releases) or build it:
+[releases](https://github.com/Lamproom/logbook/releases) or build it:
 
 ```sh
 # Arch: the drawer's libraries, PipeWire's headers, and the recorders
 sudo pacman -S --needed gtk4 gtk4-layer-shell pipewire clang \
   wf-recorder slurp ffmpeg wl-clipboard
 
-git clone https://github.com/NathanielInman/logbook
+git clone https://github.com/Lamproom/logbook
 cd logbook
 cargo build --release
 install -Dm755 target/release/logbook target/release/logbook-board -t ~/.local/bin/
