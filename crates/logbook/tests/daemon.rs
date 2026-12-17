@@ -614,6 +614,46 @@ fn the_meeting_being_recorded_is_not_queued() {
 }
 
 #[test]
+fn lineside_picks_the_region_when_it_is_installed() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    let lineside = r.root.join("bin/lineside");
+    let args = r.root.join("lineside-args");
+    script(
+        &lineside,
+        &format!(
+            "#!/bin/sh\necho \"$@\" > {}\necho '10,20 300x200'\n",
+            args.display()
+        ),
+    );
+    let code = |r: &Rig| {
+        let o = r.command(&["start", "screen"]).output().unwrap();
+        (
+            o.status.code(),
+            String::from_utf8_lossy(&o.stderr).into_owned(),
+        )
+    };
+    assert_eq!(code(&r).0, Some(0));
+    assert_eq!(r.snap()["screen"]["geometry"], "10,20 300x200");
+    let said = std::fs::read_to_string(&args).unwrap();
+    assert!(said.starts_with("pick --prompt"), "{said}");
+    r.cmd("stop", "screen");
+    r.until("the capture is saved", |r| r.snap()["screen"].is_null());
+    // A cancelled pick (exit 1, nothing said) records nothing.
+    script(&lineside, "#!/bin/sh\nexit 1\n");
+    assert_eq!(code(&r), (Some(0), String::new()));
+    assert!(r.snap()["screen"].is_null());
+    // A picker that broke says so.
+    script(
+        &lineside,
+        "#!/bin/sh\necho 'lineside: the picker did not start' >&2\nexit 1\n",
+    );
+    let (c, said) = code(&r);
+    assert_eq!(c, Some(1));
+    assert!(said.contains("picker did not start"), "{said}");
+}
+
+#[test]
 fn the_next_capture_starts_while_the_last_is_saved() {
     let mut r = Rig::new("dnd = false");
     r.up();

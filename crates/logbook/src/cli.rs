@@ -16,8 +16,8 @@ dictation and transcripts behind it
 Usage:
   logbook toggle [--center]           open or close the drawer from the clicked icon
   logbook show [--center] | hide      open or close the drawer
-  logbook toggle meeting|screen       start or stop a recording (screen asks slurp
-                                      for a region)
+  logbook toggle meeting|screen       start or stop a recording (screen asks
+                                      Lineside, else slurp, for a region)
   logbook start meeting|screen        start a recording
   logbook stop [meeting|screen]       stop one recording, or everything
   logbook mark                        mark this moment in the meeting; the
@@ -287,8 +287,31 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Asks slurp for a region; `None` when the user pressed Escape.
+/// Asks for a region: Lineside's picker when it is installed (two clicks on
+/// a frozen screen, Space for a window, Tab for a monitor), else slurp.
+/// Both print `X,Y WxH`. `None` when the user cancelled.
 fn region() -> Result<Option<String>> {
+    if let Some(lineside) = paths::which("lineside") {
+        let out = std::process::Command::new(lineside)
+            .args([
+                "pick",
+                "--prompt",
+                "Logbook records this part of the screen",
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| anyhow!("cannot run lineside: {e}"))?;
+        // A cancelled pick exits 1 and says nothing.
+        if !out.status.success() {
+            let said = String::from_utf8_lossy(&out.stderr);
+            if said.trim().is_empty() {
+                return Ok(None);
+            }
+            return Err(anyhow!("{}", said.trim()));
+        }
+        let g = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Ok((!g.is_empty()).then_some(g));
+    }
     let out = std::process::Command::new("slurp")
         .stdin(std::process::Stdio::null())
         .output()
@@ -717,7 +740,12 @@ fn doctor() -> Result<i32> {
         &[
             ("pw-record", "records meetings", true),
             ("wf-recorder", "records the screen", true),
-            ("slurp", "picks the screen region", true),
+            (
+                "slurp",
+                "picks the screen region",
+                paths::which("lineside").is_none(),
+            ),
+            ("lineside", "picks the screen region in two clicks", false),
             (
                 "ffmpeg",
                 "normalizes a capture's loudness",

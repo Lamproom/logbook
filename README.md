@@ -208,7 +208,7 @@ hl.bind("SUPER + R", hl.dsp.exec_cmd("~/.local/bin/logbook toggle screen"))
 ```
 
 ```
-logbook toggle meeting|screen   start or stop (screen asks slurp for a region)
+logbook toggle meeting|screen   start or stop (screen asks Lineside, else slurp, for a region)
 logbook start | stop [what]     stop with no argument stops everything
 logbook mark                    a heading in the transcript at this moment
 logbook dictate                 voxtype record toggle

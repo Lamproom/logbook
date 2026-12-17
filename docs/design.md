@@ -163,7 +163,11 @@ at that moment.
 
 ### Screen
 
-The CLI runs `slurp` for a region (the drawer closes first), then the daemon
+The CLI asks for a region (the drawer closes first):
+[Lineside](https://github.com/Lamproom/lineside)'s `lineside pick` when it
+is on `PATH` (two clicks on a frozen screen, Space for a window, Tab for a
+monitor; exit 1 with nothing said is a cancel), else `slurp`. Both print
+`X,Y WxH`. Then the daemon
 runs `wf-recorder -y -g <region> --audio=<source> -f
 <screen.dir>/recording-YYYYmmdd-HHMMSS.mp4`. `screen.audio = "monitor"` uses
 `<pactl get-default-sink>.monitor`. Once wf-recorder has exited the lamp

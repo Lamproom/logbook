@@ -59,7 +59,7 @@ voxtype a scratch one with `XDG_CONFIG_HOME` before clicking them.
 Never test recording against the real microphone, on any platform: the
 cpal recorder's tests write made-up samples and open no device. WirePlumber here ignores
 `pw-record --target` for a virtual source and links the default mic anyway.
-Put fake `pw-record`, `wf-recorder`, `slurp` and `ffmpeg` scripts first on
+Put fake `pw-record`, `wf-recorder`, `slurp`, `lineside` and `ffmpeg` scripts first on
 `PATH` instead: a `pw-record` that appends silence to a WAV and exits 0 on
 SIGINT exercises chunking, marks, stop and crash recovery. Set
 `transcribe.command` to a script that prints text and `wrap = []`.
