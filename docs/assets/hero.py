@@ -6,8 +6,8 @@ Lamproom hero shows, under the real waybar. A call in Chrome already has the
 mic, so the Logbook lamp is frost and says chrome. A click on the lamp
 springs the drawer out of it on the Now tab: the mic is in use, Logbook is
 not recording, and Chrome has it. Record meeting puts the lamp on air: red
-with a running clock, do not disturb on (the bell steps out of the desk
-drawer and Tannoy's pill drops the song title). Time skips ahead into the
+with a running clock, do not disturb on (Telegraph's bell crosses out
+and Tannoy's pill drops the song title). Time skips ahead into the
 second chunk, a Mark lands, and Stop hands the meeting to its transcript:
 the lamp goes amber through 1/3, 2/3, 3/3 while the drawer shows the piece
 running in Switchyard, do not disturb ends and the song comes back. When the
@@ -331,8 +331,8 @@ ALT = (
     "has the mic, and the Logbook lamp is frost with the word chrome. A click on the lamp opens the Logbook drawer "
     "on its Now tab: the mic is in use and Logbook is not recording, with Record meeting, Record screen and "
     "Dictate, then chrome (Google Chrome) on the Shure MV7, then the three most recent recordings. Record meeting "
-    "puts it on air: the lamp turns red with a running clock, do not disturb turns on, so its bell leaves the desk "
-    "drawer and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, Stop "
+    "puts it on air: the lamp turns red with a running clock, do not disturb turns on, so Telegraph's bell "
+    "crosses out and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, Stop "
     "and Mark. The clock skips ahead into chunk 2, a click on Mark adds 1 mark at 00:24:13, and a click on Stop "
     "hands the meeting to its transcript: the lamp turns amber and counts 1/3, 2/3, 3/3 while the drawer shows "
     "the pieces running in Switchyard with a progress bar, do not disturb turns off and the song comes back. When "
@@ -341,24 +341,23 @@ ALT = (
     "lands in the notes."
 )
 
-DND = [(REC + LAG, "on"), (STOPPED + LAG, "off")]
+DND = [(REC + LAG, "quiet-dnd"), (STOPPED + LAG, "quiet")]
 hero = kit.Hero(T, STILL, ALT, changes={
     # The bar names the focused window: the notes in Neovide.
     "hyprland/window": [(0.0, "notes")],
     "custom/logbook": [(0.0, "mic"), (REC, "recording-start"), (SKIP, "recording-skip"), (ONWARD, "recording"),
                        (STOPPED, "transcribing"), (READY, "mic")],
     # Logbook turns do not disturb on while it records a meeting and gives
-    # it back after; swaync's bell steps out of the desk drawer, and Tannoy
+    # it back after; Telegraph's bell crosses out, and Tannoy
     # keeps the song title off the bar.
-    "custom/silence-notifications": DND,
-    "custom/silence-notifications#on": DND,
+    "custom/telegraph": DND,
     "custom/tannoy": [(REC + LAG, "hidden"), (STOPPED + LAG, "playing")],
 })
 # The camera: the media pill to the clock, the drawer above the lamps and
 # the notes beside it, a faithful crop of the 1920x1080 desk. Its edges fall
 # in the bar's gaps: past the window title on the left, between Timetable
 # and the tray on the right.
-VIEW = kit.View(610.6, 1080 - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
+VIEW = kit.View(608.5, 1080 - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
 hero.view(VIEW)
 svg: Svg = hero.svg
 svg.css.append(METER_CSS)
