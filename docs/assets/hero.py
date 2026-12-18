@@ -281,7 +281,7 @@ DONE = Now("mic", others=CHROME, recent=(Rec("meeting", STARTED, "24 min \u00b7 
 
 # The moments dot-files' tour shows (docs/bar/apps.py), and each look by
 # name, for `preview.py --panel logbook mic` there.
-MOMENTS = {"mic": MIC_IN_USE, "onair": CHUNK_2, "marked": MARKED, "transcribing": PIECES[1], "ready": DONE}
+MOMENTS = {"mic": MIC_IN_USE, "onair": CHUNK_2, "marked": MARKED, "transcribing": PIECES[0], "ready": DONE}
 PANELS = {name: (lambda s=s: panel(s)) for name, s in MOMENTS.items()}
 
 
@@ -305,7 +305,7 @@ def center(spot):
 # the story below it.
 
 import bar  # noqa: E402
-from svgkit import DIM, FG, FROST, Svg, at, visible_points  # noqa: E402
+from svgkit import CUT, DIM, FG, FROST, Svg, at, visible_points  # noqa: E402
 
 T = 18.0  # loop seconds
 CLICK_LAMP, OPEN = 1.0, 1.08
@@ -385,7 +385,7 @@ def tick(element: str, text: str) -> str:
     """The big clock, one frame per second of the lamp's."""
     out = []
     for a, b, c in CLOCKS:
-        name = svg.keyframes("opacity", visible_points([(a, b)], fade=0.01, loop=T))
+        name = svg.keyframes("opacity", visible_points([(a, b)], fade=CUT, loop=T))
         out.append(f'<g class="a" style="animation-name:{name}" opacity="{1 if at([(a, b)], STILL) else 0}">'
                    f'{element.replace(f">{text}<", f">{c}<")}</g>')
     return "".join(out)
@@ -399,7 +399,7 @@ hero.window(NX, NY, NW, NH, "neovide \u00b7 ~/Sites/notes/retro.md")
 def note(row, s, color=FG, spans=None, bold=False, y=None):
     """A line of the notes, shown during `spans` (always, without)."""
     if spans:
-        name = svg.keyframes("opacity", visible_points(spans, fade=0.05, loop=T))
+        name = svg.keyframes("opacity", visible_points(spans, fade=CUT, loop=T))
         svg.add(f'<g class="a" style="animation-name:{name}" opacity="{1 if at(spans, STILL) else 0}">')
     svg.text(NX + 20, y or NY + 66 + row * 21, s, 13.5, color, 700 if bold else 400)
     if spans:
