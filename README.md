@@ -117,7 +117,7 @@ take `--json`.
 
 ## Install
 
-Logbook is at 0.5 and runs on Linux with Wayland and PipeWire; Hyprland gets
+Logbook is at 0.6 and runs on Linux with Wayland and PipeWire; Hyprland gets
 the exact-icon anchoring. Grab a tarball from the
 [releases](https://github.com/Lamproom/logbook/releases) or build it:
 
