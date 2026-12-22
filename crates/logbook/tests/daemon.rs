@@ -920,10 +920,14 @@ fn the_cli_says_what_it_does_not_take() {
     let slurp = r.root.join("bin/slurp");
     let put = |s: &str| script(&slurp, &format!("#!/bin/sh\necho '{s}' >&2\nexit 1\n"));
     r.up();
+    let no_lineside = r.root.join("bin");
     put("selection cancelled");
-    assert_eq!(code(&mut r.command(&["start", "screen"])).0, Some(0));
+    assert_eq!(
+        code(r.command(&["start", "screen"]).env("PATH", &no_lineside)).0,
+        Some(0)
+    );
     put("compositor does not support wlr-layer-shell");
-    let (c, said) = code(&mut r.command(&["start", "screen"]));
+    let (c, said) = code(r.command(&["start", "screen"]).env("PATH", &no_lineside));
     assert_eq!(c, Some(1));
     assert!(said.contains("wlr-layer-shell"), "{said}");
     // No window opens: the drawer's program is a stand-in.

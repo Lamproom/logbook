@@ -58,7 +58,7 @@ jobs:
       # points pkg-config at them for the rest of the job.
       - name: Linux libraries
         if: runner.os == 'Linux'
-        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.4.3
+        uses: Lamproom/bar-anchor/.github/actions/gtk4-layer-shell@v0.5.0
         with:
           packages: libpipewire-0.3-dev libspa-0.2-dev clang libclang-dev
       - name: Build
