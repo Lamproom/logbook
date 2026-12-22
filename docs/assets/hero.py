@@ -327,8 +327,8 @@ STILL = 7.6  # reduced motion: on air, one mark, the drawer open
 
 # The README's alt text says the same.
 ALT = (
-    "A dark desktop under a floating waybar of frosted pills. Meeting notes are open in Neovide, a call in Chrome "
-    "has the mic, and the Logbook lamp is frost with the word chrome. A click on the lamp opens the Logbook drawer "
+    "A dark desktop under a floating Gantry bar of frosted pills. Meeting notes are open in Neovide, a call in Chrome "
+    "has the mic, and Logbook's 5-bar VU meter is frost with the word chrome and a pip on the active workspace. A click on the lamp opens the Logbook drawer "
     "on its Now tab: the mic is in use and Logbook is not recording, with Record meeting, Record screen and "
     "Dictate, then chrome (Google Chrome) on the Shure MV7, then the three most recent recordings. Record meeting "
     "puts it on air: the lamp turns red with a running clock, do not disturb turns on, so Telegraph's bell "
@@ -353,11 +353,12 @@ hero = kit.Hero(T, STILL, ALT, changes={
     "custom/telegraph": DND,
     "custom/tannoy": [(REC + LAG, "hidden"), (STOPPED + LAG, "playing")],
 })
-# The camera: the media pill to the clock, the drawer above the lamps and
-# the notes beside it, a faithful crop of the 1920x1080 desk. Its edges fall
-# in the bar's gaps: past the window title on the left, between Timetable
-# and the tray on the right.
-VIEW = kit.View(608.5, 1080 - 1200 * kit.CANVAS_H / kit.CANVAS_W, 1200)
+# The camera: window title through desk pill (keeping Tannoy visible so DND
+# hiding the song shows, and Telegraph's bell crosses out), tall enough for
+# the transcribing drawer above the 38 px bar.
+VIEW_X, VIEW_R = 309.0, 1447.7
+VIEW_W = VIEW_R - VIEW_X
+VIEW = kit.View(VIEW_X, 1080 - VIEW_W * kit.CANVAS_H / kit.CANVAS_W, VIEW_W)
 hero.view(VIEW)
 svg: Svg = hero.svg
 svg.css.append(METER_CSS)
@@ -391,8 +392,8 @@ def tick(element: str, text: str) -> str:
     return "".join(out)
 
 
-# The notes: Neovide on the active workspace, beside the drawer.
-NX, NY, NW, NH = 1404, 432, 398, 584
+# The notes: Neovide on the active workspace, left of the drawer.
+NX, NY, NW, NH = 336, 456, 440, 558
 hero.window(NX, NY, NW, NH, "neovide \u00b7 ~/Sites/notes/retro.md")
 
 

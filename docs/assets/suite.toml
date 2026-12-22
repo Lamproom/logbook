@@ -5,12 +5,12 @@
 name = "Logbook"
 repo = "https://github.com/Lamproom/logbook"
 language = "Rust"
-# Its module in packages/waybar/.config/waybar/config.jsonc.
+# Its lamp in Gantry's suite layout.
 module = "custom/logbook"
 # "Logbook for <purpose>" in the README's list of the suite.
 purpose = "the mic"
 # The "In the bar" cell of the suite table.
-lamp = "On Air for meetings, captures, dictation and any app with the mic"
+lamp = "A 5-bar VU meter (and workspace pip) for meetings, captures, dictation and any app with the mic"
 # Scripts and programs it replaced. dot-files' build fails if a doc still
 # mentions one outside a sentence that says it was replaced.
 retired = [
