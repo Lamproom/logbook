@@ -1,0 +1,3 @@
+name = "logbook"
+bins = ["logbook", "logbook-board"]
+build_args = ["-p", "logbook", "-p", "logbook-board"]
