@@ -37,3 +37,18 @@ progressbar.prog progress {
 .row .kind { color: @ba_accent; font-size: 16px; }
 .row .title { font-size: 13px; }
 button.flat-chip.icon { padding: 2px 7px; }
+
+/* ---- bar-anchor v0.7.0 scale presets ---- */
+window.drawer.scale-comfort .small { font-size: 12.5px; }
+window.drawer.scale-comfort .glyph { font-size: 16px; }
+window.drawer.scale-comfort .t-label { font-size: 11.5px; }
+window.drawer.scale-comfort .big { font-size: 30px; }
+window.drawer.scale-comfort .row .kind { font-size: 18.5px; }
+window.drawer.scale-comfort .row .title { font-size: 15px; }
+
+window.drawer.scale-large .small { font-size: 13.5px; }
+window.drawer.scale-large .glyph { font-size: 17.5px; }
+window.drawer.scale-large .t-label { font-size: 12.5px; }
+window.drawer.scale-large .big { font-size: 32.5px; }
+window.drawer.scale-large .row .kind { font-size: 20px; }
+window.drawer.scale-large .row .title { font-size: 16px; }
