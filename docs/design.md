@@ -377,7 +377,9 @@ tabs, tiles, rows, buttons, notice and footer. Logbook's own stylesheet adds
 only its own widgets (the big clock, the level meter, the progress bar).
 `~/.config/bar-anchor/style.css` restyles every drawer, then
 `~/.config/logbook/style.css` this one; an edit to either shows in the
-open drawer at once. `theme.font` sets the font family. The lamp's
+open drawer at once. `theme.font` sets the font family; `theme.from` and
+`theme.accent` are still read but ignored, since the colors are the
+palette's. The lamp's
 states take the palette's state classes: `stop` on air and dictating,
 `caution` saving and transcribing, `frost` while another app has the mic,
 `idle` off.
