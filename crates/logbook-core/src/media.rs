@@ -248,7 +248,7 @@ pub fn parse_mp4(data: &[u8]) -> Option<f64> {
         let d = u32::from_be_bytes(mvhd.get(16..20)?.try_into().ok()?) as u64;
         (s, d)
     };
-    (scale > 0).then(|| duration as f64 / scale as f64)
+    (scale > 0).then_some(duration as f64 / scale as f64)
 }
 
 /// The body of the box at `path`, searching only the top level of each.
