@@ -218,20 +218,29 @@ hl.bind("SUPER + R", hl.dsp.exec_cmd("~/.local/bin/logbook toggle screen"))
 ```
 
 ```
-logbook toggle meeting|screen   start or stop (screen asks Lineside, else slurp, for a region)
-logbook start | stop [what]     stop with no argument stops everything
-logbook mark                    a heading in the transcript at this moment
-logbook dictate                 voxtype record toggle
-logbook queue <dir>             transcribe an old meeting folder
-logbook copy [dir]              the newest transcript to the clipboard
+logbook toggle meeting|screen        start or stop (screen asks Lineside, else slurp)
+logbook start | stop [what]          stop with no argument stops everything
+logbook mark [--kind K] [--at S] [NOTE...]
+                                     drop a tagged mark and aside at this moment
+logbook mark --prompt                open the anchored quick-note popover
+logbook dictate                      voxtype record toggle
+logbook queue <dir>                  transcribe an old meeting folder
+logbook brief [dir|latest]           generate brief.md + brief.json (preserves raw)
+logbook queue-brief <dir>            queue a meeting folder for a brief
+logbook show [dir|latest] [--json|--raw|--brief|--marks|--for-agent]
+logbook copy [dir|latest] [--brief|--for-agent|--path]
+logbook followups [dir|latest] [--apply]
+logbook sync-append [dir|latest] [--target PATH] [--dry-run]
+logbook meta [dir|latest] --title T  override a meeting's title
 ```
 
 ## Where things go
 
 Meetings go to `~/Audio/meetings/<YYYY-MM-DD_HH-MM-SS>/` as 15 minute
-`chunk-NNN-HHMMSS.wav` files (16 kHz mono), with `marks.json` and
-`transcript.md` beside them. That's the layout `meeting-record.sh` used, so
-old folders list and transcribe too. Screen captures go to
+`chunk-NNN-HHMMSS.wav` files (16 kHz mono), with `marks.json`, `meta.json`,
+`segments.json`, agent-ready `transcript.md` (`logbook.transcript.v2`), and
+optional derived `brief.md` / `brief.json` beside them. That preserves the layout
+`meeting-record.sh` used, so old folders list and transcribe too. Screen captures go to
 `~/Videos/recording-YYYYmmdd-HHMMSS.mp4`. Both folders, the chunk length,
 the input, the transcriber and the icons are in
 `~/.config/logbook/config.toml`; [docs/design.md](docs/design.md#config-keys)

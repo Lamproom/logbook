@@ -156,10 +156,35 @@ reader takes as "to the end of the file". An overrun or a default input that
 moved loses a moment and goes on. A device that goes away ends the
 chunk, and the ticker starts the next one as it does for a dead pw-record.
 
-**Marks.** `logbook mark` stores seconds of the meeting's audio so far in
-the folder's `marks.json` (`[{"at": 1872.4}]`), so a suspend, a clock step or
-a gap between recorders does not move it. The transcript gets `## Mark 2 · 00:31:12`
-at that moment.
+**Marks.** `logbook mark [--kind K] [--at S] [NOTE...]` stores seconds of
+the meeting's audio so far (plus optional `kind`: `mark`, `decision`, `action`,
+`question`, or `quote`, and optional `note`) in the folder's `marks.json`
+(`[{"id":"m1","at":1872.4,"created_at":"...","kind":"decision","note":"check KMS"}]`),
+so a suspend, a clock step or a gap between recorders does not move it. Older
+`{"at": 1872.4}` objects and float arrays continue to load. `logbook mark --prompt`
+freezes the current audio offset and asks `logbook-board` to open the anchored
+quick-note popover.
+
+**Meeting metadata, transcript v2, and briefs.** When a meeting starts and
+`timetable.enabled` is true, Logbook queries Timetable's local socket off the
+state lock for the overlapping event and saves `meta.json` (`title`,
+`started_at`, `ended_at`, `source`, and `calendar` with provider, uid, start,
+end, platform, link, organizer, and attendees). `logbook transcribe` writes
+`transcript.md` using schema `logbook.transcript.v2` (YAML frontmatter, a
+`## Mark Index` table, and HTML-comment-fenced `HUMAN ASIDE` / `HUMAN MARK`
+blocks under `## Raw Transcript`), strips voxtype stdout preamble lines, and
+caches raw segment outputs in `segments.json` so editing a mark or title
+re-renders `transcript.md` without re-running ASR. `transcribe.post_command`
+optionally runs after `transcript.md` is written, receiving the meeting folder
+as its last argument.
+
+`logbook brief <dir>` runs independently of `transcript.md` (preserving the raw
+transcript byte-for-byte), invokes `brief.command` with a strict JSON prompt
+on stdin, writes `brief.json` and `brief.md` (summary, decisions, open
+questions, candidate Waybill follow-ups, and optional sync-note append
+candidate matched by `brief.sync_notes` globs), and never runs `waybill add` or
+appends to sync notes without explicit opt-in (`followups --apply`,
+`sync-append`, or `auto_append = true`).
 
 ### Screen
 
@@ -429,9 +454,14 @@ reaches it the same way.
 {"cmd":"start","what":"screen","geometry":"10,20 300x200"}
 {"cmd":"stop"}
 {"cmd":"stop","what":"screen"}
-{"cmd":"mark"}
+{"cmd":"mark","note":"check KMS","kind":"decision","at":1872.4}
+{"cmd":"prompt_mark","anchor":{...}}
+{"cmd":"edit_mark","dir":"...","index":1,"note":"updated","kind":"action"}
+{"cmd":"set_title","dir":"...","title":"Athena Cutover Sync"}
 {"cmd":"queue","dir":"/home/n/Audio/meetings/2026-11-11_10-02-00"}
 {"cmd":"forget","dir":"..."}
+{"cmd":"queue_brief","dir":"..."}
+{"cmd":"forget_brief","dir":"..."}
 {"cmd":"rescan"}
 {"cmd":"snapshot"}
 {"cmd":"subscribe","kind":"bar"}
@@ -442,11 +472,16 @@ reaches it the same way.
 {"cmd":"board_visible","visible":true}
 {"cmd":"progress","dir":"...","done":1,"total":3,"done_secs":900.0,"total_secs":2700.0}
 {"cmd":"finished","dir":"...","ok":true}
+{"cmd":"brief_finished","dir":"...","ok":true}
 ```
 
 Replies are `{"ok":true,"message":"..."}` or `{"ok":false,"error":"..."}`.
 Board events: `{"event":"snapshot","snapshot":{...}}`, `show`, `toggle`,
-`hide`. A drawer skips an event it does not know (`bar_anchor::link`). When
+`prompt_mark` (`{"event":"prompt_mark","anchor":{...},"at":42.5}`), and
+`hide`. A bar line emitted to `subscribe` `kind:"bar"` keeps Waybar's fields
+and adds optional Gantry capsule fields while recording: `elapsed`, `levels`,
+`marks` (normalized 0..1 positions), `marks_count`, and `actions`
+(`BarAction { id, icon, label, tooltip, cmd, tone }`). A drawer skips an event it does not know (`bar_anchor::link`). When
 the connection ends it shows that it is offline and nothing else, and tries
 again every 800 ms. It sends `board_visible` when it opens and closes, and
 `board_visible` `true` again when the daemon comes back while it is open. The
@@ -488,6 +523,21 @@ runner = "auto"       # "auto", "switchyard" or "direct"
 task = "logbook-transcribe"
 command = ["voxtype", "transcribe"]   # the WAV path is appended
 wrap = ["lowprio"]    # what a direct run is wrapped in
+post_command = []     # optional hook run after transcript.md is written
+
+[timetable]
+enabled = true        # attach calendar title/attendees from Timetable on start
+match_window_mins = 15
+
+[brief]
+enabled = false       # auto-queue brief after transcribe finishes
+runner = "auto"       # "auto", "switchyard" or "direct"
+task = "logbook-brief"
+command = ["claude", "-p", "--model", "sonnet"]
+# [[brief.sync_notes]]
+# match = "*Cutover*"
+# path = "~/Sites/notes/sync.md"
+# auto_append = false
 
 [mic]
 watch = true
@@ -510,7 +560,8 @@ recent = 30           # recordings and dictations listed
 | 1, 2, 3, 4 | Now, Recordings, Transcripts, Dictations |
 | Tab, Shift+Tab | the next and the previous tab |
 | r | start or stop a meeting |
-| m | mark |
+| m | quick mark |
+| n | focus quick-note entry (or open popover) |
 | s | start (via slurp) or stop a screen capture |
 | Esc, a click outside | close |
 
