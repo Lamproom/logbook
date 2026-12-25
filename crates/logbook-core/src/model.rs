@@ -1,6 +1,7 @@
 //! What the daemon knows, as one snapshot the bar module, the drawer and
 //! `logbook status` all read.
 
+use crate::library::{deserialize_marks, Mark};
 use serde::{Deserialize, Serialize};
 
 /// The lamp's state, most urgent first. The bar shows the first that holds.
@@ -13,7 +14,7 @@ pub enum Lamp {
     Dictating,
     /// A screen capture's loudness pass, or voxtype typing out.
     Processing,
-    /// Transcripts are being made or wait in the queue.
+    /// Transcripts or post-transcribe briefs are being made or wait in queue.
     Transcribing,
     /// Another app has the mic open.
     Mic,
@@ -68,10 +69,17 @@ pub struct Meeting {
     pub chunk: u32,
     /// The chunk file being written, for the drawer's level meter.
     pub chunk_path: String,
-    /// Seconds from the start of each mark so far.
-    pub marks: Vec<f64>,
+    /// Marks dropped so far, sorted by audio offset. Accepts legacy float arrays.
+    #[serde(default, deserialize_with = "deserialize_marks")]
+    pub marks: Vec<Mark>,
     /// The input being recorded.
     pub source: String,
+    /// Matched Timetable event title or user override.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Short calendar summary (`10:00-10:45 · 4 people`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub calendar_summary: Option<String>,
     /// Stop was asked for and the recorder has not closed its file yet.
     /// Until it has, the mic is open.
     #[serde(default)]
@@ -125,12 +133,21 @@ pub enum JobState {
     Failed,
 }
 
-/// A meeting waiting for, or getting, its transcript.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum JobKind {
+    #[default]
+    Transcribe,
+    Brief,
+}
+
+/// A meeting waiting for, or getting, its transcript or brief.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(default)]
 pub struct Job {
     pub dir: String,
     pub state: JobState,
+    pub kind: JobKind,
     /// `switchyard` or `direct`, once started.
     pub runner: Option<String>,
     /// Segments done and in all.
@@ -144,7 +161,7 @@ pub struct Job {
     /// it holds the main line.
     pub behind: Option<String>,
     pub error: Option<String>,
-    /// When it was queued, Unix seconds: a transcript written after that is
+    /// When it was queued, Unix seconds: an artifact written after that is
     /// this job's, whoever reported it.
     pub queued_at: f64,
 }
@@ -194,21 +211,44 @@ pub enum Transcript {
     Ready,
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum BriefState {
+    #[default]
+    None,
+    Queued,
+    Running,
+    Failed,
+    Ready,
+}
+
 /// A finished recording on disk.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct Recording {
     pub kind: Kind,
     /// The meeting folder or the capture file.
     pub path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
     /// Unix seconds, from the name.
     pub started: f64,
     /// Seconds of audio or video.
     pub length: f64,
     pub chunks: u32,
     pub marks: u32,
+    #[serde(default)]
+    pub noted_marks: u32,
     pub transcript: Transcript,
     /// `transcript.md`, or the old scripts' `transcript.txt`.
     pub transcript_path: Option<String>,
+    #[serde(default)]
+    pub brief: BriefState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub brief_path: Option<String>,
+    #[serde(default)]
+    pub followups: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sync_note_target: Option<String>,
     pub bytes: u64,
 }
 
@@ -283,6 +323,9 @@ pub struct Snapshot {
     /// PipeWire answered; without it the mic list is unknown.
     pub mic_known: bool,
     pub jobs: Vec<Job>,
+    /// Post-transcribe brief jobs, tracked independently from transcripts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub brief_jobs: Vec<Job>,
     pub recordings: Vec<Recording>,
     /// What voxtype has kept of your dictation.
     #[serde(default)]
@@ -313,8 +356,21 @@ impl Snapshot {
         self.jobs.iter().find(|j| j.state == JobState::Running)
     }
 
+    pub fn running_brief_job(&self) -> Option<&Job> {
+        self.brief_jobs
+            .iter()
+            .find(|j| j.state == JobState::Running)
+    }
+
     pub fn pending_jobs(&self) -> usize {
         self.jobs
+            .iter()
+            .filter(|j| j.state != JobState::Failed)
+            .count()
+    }
+
+    pub fn pending_brief_jobs(&self) -> usize {
+        self.brief_jobs
             .iter()
             .filter(|j| j.state != JobState::Failed)
             .count()
@@ -329,7 +385,7 @@ pub fn lamp(s: &Snapshot) -> Lamp {
         Lamp::Dictating
     } else if !s.saving.is_empty() || s.dictation == Dictation::Transcribing {
         Lamp::Processing
-    } else if s.pending_jobs() > 0 {
+    } else if s.pending_jobs() > 0 || s.pending_brief_jobs() > 0 {
         Lamp::Transcribing
     } else if s.others().next().is_some() {
         Lamp::Mic
@@ -351,6 +407,11 @@ mod tests {
             ..Default::default()
         });
         assert_eq!(lamp(&s), Lamp::Mic);
+        s.brief_jobs.push(Job {
+            kind: JobKind::Brief,
+            ..Default::default()
+        });
+        assert_eq!(lamp(&s), Lamp::Transcribing);
         s.jobs.push(Job::default());
         assert_eq!(lamp(&s), Lamp::Transcribing);
         s.dictation = Dictation::Transcribing;
@@ -403,6 +464,18 @@ mod tests {
     fn a_job_from_another_version_still_reads() {
         let j: Job = serde_json::from_str(r#"{"dir":"/m","state":"queued","new":1}"#).unwrap();
         assert_eq!(j.dir, "/m");
+        assert_eq!(j.kind, JobKind::Transcribe);
+    }
+
+    #[test]
+    fn meeting_reads_legacy_float_marks() {
+        let m: Meeting = serde_json::from_str(
+            r#"{"dir":"/m","started":1.0,"chunk":1,"chunk_path":"/m/c.wav","marks":[12.5,30.0],"source":"mic"}"#,
+        )
+        .unwrap();
+        assert_eq!(m.marks.len(), 2);
+        assert_eq!(m.marks[0].at, 12.5);
+        assert_eq!(m.marks[1].at, 30.0);
     }
 
     #[test]
@@ -426,6 +499,11 @@ mod tests {
         let mut s = Snapshot::default();
         s.jobs.push(Job {
             state: JobState::Failed,
+            ..Default::default()
+        });
+        s.brief_jobs.push(Job {
+            state: JobState::Failed,
+            kind: JobKind::Brief,
             ..Default::default()
         });
         assert_eq!(lamp(&s), Lamp::Off);

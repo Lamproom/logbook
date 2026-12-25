@@ -3,6 +3,7 @@
 //! "anchor":{...}}`, `{"event":"show",...}`), so a sibling can talk to any of
 //! them without a shared crate.
 
+use crate::library::MarkKind;
 use crate::model::Snapshot;
 use crate::Anchor;
 use anyhow::{anyhow, Result};
@@ -15,7 +16,7 @@ use std::time::Duration;
 pub enum SubKind {
     /// Snapshots and show/hide events, for the drawer.
     Board,
-    /// Waybar JSON lines, already formatted.
+    /// Waybar/Gantry JSON lines, already formatted.
     Bar,
 }
 
@@ -72,14 +73,52 @@ pub enum Request {
         #[serde(default)]
         what: Option<What>,
     },
-    /// Marks this moment in the meeting being recorded.
-    Mark,
+    /// Marks this moment (or frozen `at` audio seconds) in the active meeting.
+    Mark {
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        kind: Option<MarkKind>,
+        #[serde(default)]
+        at: Option<f64>,
+    },
+    /// Freezes the current audio offset and asks `logbook-board` to open the
+    /// anchored quick-note popover.
+    PromptMark {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+    },
+    /// Edits an existing mark's note or kind (1-based `index`) on the active
+    /// meeting or `dir`, re-rendering `transcript.md` if `segments.json` exists.
+    EditMark {
+        #[serde(default)]
+        dir: Option<String>,
+        index: usize,
+        #[serde(default)]
+        note: Option<String>,
+        #[serde(default)]
+        kind: Option<MarkKind>,
+    },
+    /// Overrides the meeting title in `meta.json` (and active snapshot).
+    SetTitle {
+        #[serde(default)]
+        dir: Option<String>,
+        title: String,
+    },
     /// Queues a meeting folder for a transcript.
     Queue {
         dir: String,
     },
     /// Drops a failed or queued transcript job.
     Forget {
+        dir: String,
+    },
+    /// Queues a meeting folder for a post-transcribe brief.
+    QueueBrief {
+        dir: String,
+    },
+    /// Drops a failed or queued brief job.
+    ForgetBrief {
         dir: String,
     },
     /// Lists the recordings on disk and voxtype's dictation history again.
@@ -94,6 +133,13 @@ pub enum Request {
     },
     /// Sent by `logbook transcribe` when it ends.
     Finished {
+        dir: String,
+        ok: bool,
+        #[serde(default)]
+        error: Option<String>,
+    },
+    /// Sent by `logbook brief` when it ends.
+    BriefFinished {
         dir: String,
         ok: bool,
         #[serde(default)]
@@ -153,16 +199,45 @@ pub enum Event {
         #[serde(default)]
         anchor: Option<Anchor>,
     },
+    PromptMark {
+        #[serde(default)]
+        anchor: Option<Anchor>,
+        at: f64,
+    },
     Hide,
 }
 
-/// The line a waybar `custom` module with `"return-type": "json"` reads.
+/// Optional inline action button exposed to Gantry inside a recording capsule.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BarAction {
+    pub id: String,
+    pub icon: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tooltip: Option<String>,
+    pub cmd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tone: Option<String>,
+}
+
+/// The line a waybar/Gantry `custom` module with `"return-type": "json"` reads.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct BarLine {
     pub text: String,
     pub class: Vec<String>,
     pub alt: String,
     pub tooltip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub levels: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub marks: Vec<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub marks_count: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub actions: Vec<BarAction>,
 }
 
 /// Sends one request and reads one reply, waiting at most `timeout`.
@@ -223,8 +298,37 @@ mod tests {
                 geometry: Some("10,20 300x200".into())
             }
         );
-        let s = serde_json::to_string(&Request::Mark).unwrap();
-        assert_eq!(s, r#"{"cmd":"mark"}"#);
+        // Bare legacy mark still parses cleanly.
+        let r: Request = serde_json::from_str(r#"{"cmd":"mark"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::Mark {
+                note: None,
+                kind: None,
+                at: None
+            }
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"mark","note":"ship it","kind":"decision","at":125.4}"#)
+                .unwrap();
+        assert_eq!(
+            r,
+            Request::Mark {
+                note: Some("ship it".into()),
+                kind: Some(MarkKind::Decision),
+                at: Some(125.4),
+            }
+        );
+        let r: Request =
+            serde_json::from_str(r#"{"cmd":"brief_finished","dir":"/m","ok":true}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::BriefFinished {
+                dir: "/m".into(),
+                ok: true,
+                error: None
+            }
+        );
         let r: Request = serde_json::from_str(
             r#"{"cmd":"show","anchor":{"monitor":"DP-2","edge":"bottom","x":2310,"y":1428,"width":2560,"height":1440,"reserved":[0,0,0,24],"center":false}}"#,
         )
@@ -233,9 +337,35 @@ mod tests {
     }
 
     #[test]
-    fn event_shapes() {
+    fn event_and_bar_line_shapes() {
         let e = serde_json::to_string(&Event::Hide).unwrap();
         assert_eq!(e, r#"{"event":"hide"}"#);
+        let p = Event::PromptMark {
+            anchor: None,
+            at: 42.0,
+        };
+        let s = serde_json::to_string(&p).unwrap();
+        assert_eq!(serde_json::from_str::<Event>(&s).unwrap(), p);
+        let b = BarLine {
+            text: "R 00:01:02".into(),
+            class: vec!["recording".into()],
+            alt: "recording".into(),
+            tooltip: "x".into(),
+            elapsed: Some(62),
+            levels: vec![0.2, 0.8],
+            marks: vec![0.5],
+            marks_count: Some(1),
+            actions: vec![BarAction {
+                id: "mark".into(),
+                icon: "flag".into(),
+                label: Some("1".into()),
+                tooltip: Some("Quick mark".into()),
+                cmd: "logbook mark".into(),
+                tone: None,
+            }],
+        };
+        let json = serde_json::to_string(&b).unwrap();
+        assert_eq!(serde_json::from_str::<BarLine>(&json).unwrap(), b);
     }
 
     #[test]

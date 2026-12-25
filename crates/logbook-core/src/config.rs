@@ -10,6 +10,8 @@ pub struct Config {
     pub meeting: MeetingConfig,
     pub screen: ScreenConfig,
     pub transcribe: TranscribeConfig,
+    pub brief: BriefConfig,
+    pub timetable: TimetableConfig,
     pub mic: MicConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
@@ -113,6 +115,9 @@ pub struct TranscribeConfig {
     /// What a direct run is wrapped in, so it never fights a build for the
     /// machine. Empty runs it bare.
     pub wrap: Vec<String>,
+    /// Optional hook run after `transcript.md` is written, with the meeting
+    /// folder appended as its last argument (e.g. a brief generator).
+    pub post_command: Vec<String>,
 }
 
 impl Default for TranscribeConfig {
@@ -122,6 +127,71 @@ impl Default for TranscribeConfig {
             task: "logbook-transcribe".into(),
             command: vec!["voxtype".into(), "transcribe".into()],
             wrap: vec!["lowprio".into()],
+            post_command: vec![],
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct TimetableConfig {
+    /// Query Timetable's local socket when a meeting starts to attach title,
+    /// platform, link, and attendees.
+    pub enabled: bool,
+    /// Match events starting within this many minutes of meeting start.
+    pub match_window_mins: u32,
+}
+
+impl Default for TimetableConfig {
+    fn default() -> Self {
+        TimetableConfig {
+            enabled: true,
+            match_window_mins: 15,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct SyncNoteRule {
+    /// Case-insensitive glob matched against the meeting title.
+    #[serde(rename = "match")]
+    pub match_pattern: String,
+    /// Target Markdown note to preview or append to.
+    pub path: String,
+    /// Append automatically after briefing (default false: opt-in only).
+    pub auto_append: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct BriefConfig {
+    /// Queue a post-transcribe brief automatically after transcription finishes.
+    pub enabled: bool,
+    /// `auto` queues in Switchyard when available, else runs directly.
+    pub runner: String,
+    /// The non-blocking Switchyard task `logbook setup` installs.
+    pub task: String,
+    /// Command receiving the brief prompt + transcript on stdin and printing
+    /// JSON (or fenced JSON) on stdout.
+    pub command: Vec<String>,
+    /// Rules mapping meeting titles to sync notes.
+    pub sync_notes: Vec<SyncNoteRule>,
+}
+
+impl Default for BriefConfig {
+    fn default() -> Self {
+        BriefConfig {
+            enabled: false,
+            runner: "auto".into(),
+            task: "logbook-brief".into(),
+            command: vec![
+                "claude".into(),
+                "-p".into(),
+                "--model".into(),
+                "sonnet".into(),
+            ],
+            sync_notes: vec![],
         }
     }
 }
@@ -295,5 +365,23 @@ mod tests {
         )
         .unwrap();
         assert_eq!(c.theme.font.as_deref(), Some("PragmataPro Liga"));
+    }
+
+    #[test]
+    fn reads_timetable_and_brief_config_and_rejects_typos() {
+        let c = Config::parse(
+            "[timetable]\nmatch_window_mins = 20\n\
+             [brief]\nenabled = true\nrunner = \"direct\"\n\
+             [[brief.sync_notes]]\nmatch = \"*Cutover*\"\npath = \"~/Sites/notes/sync.md\"\nauto_append = true\n",
+        )
+        .unwrap();
+        assert!(c.timetable.enabled);
+        assert_eq!(c.timetable.match_window_mins, 20);
+        assert!(c.brief.enabled);
+        assert_eq!(c.brief.runner, "direct");
+        assert_eq!(c.brief.sync_notes.len(), 1);
+        assert_eq!(c.brief.sync_notes[0].match_pattern, "*Cutover*");
+        assert!(c.brief.sync_notes[0].auto_append);
+        assert!(Config::parse("[brief]\nenable = true\n").is_err());
     }
 }

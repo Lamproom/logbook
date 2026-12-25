@@ -146,24 +146,28 @@ pub fn reload() -> bool {
     call(r#"{"cmd":"reload"}"#).is_ok_and(|r| r.ok)
 }
 
-/// The step that runs the worker. Switchyard runs it with bash, or with
-/// PowerShell on Windows, where a quoted program needs `&`.
-fn step(logbook: &str, powershell: bool) -> String {
+/// The step that runs a worker subcommand (`transcribe` or `brief`).
+/// Switchyard runs it with bash, or with PowerShell on Windows, where a
+/// quoted program needs `&`.
+fn step(logbook: &str, sub: &str, powershell: bool) -> String {
     let exe = quoted(logbook, powershell);
     let call = if powershell { "& " } else { "" };
-    format!("{call}'{exe}' transcribe '{{dir}}'")
+    format!("{call}'{exe}' {sub} '{{dir}}'")
 }
 
-/// The task `logbook setup` writes to Switchyard's `tasks.d`.
-pub fn manifest(task: &str, logbook: &str) -> String {
+/// The tasks `logbook setup` writes to Switchyard's `tasks.d`.
+pub fn manifest(transcribe_task: &str, brief_task: &str, logbook: &str) -> String {
     // As TOML strings, quotes and all: a Windows path is full of escapes.
-    let step = toml::Value::from(step(logbook, cfg!(windows)));
-    let key = toml::Value::from(task);
+    let tx_step = toml::Value::from(step(logbook, "transcribe", cfg!(windows)));
+    let tx_key = toml::Value::from(transcribe_task);
+    let br_step = toml::Value::from(step(logbook, "brief", cfg!(windows)));
+    let br_key = toml::Value::from(brief_task);
     format!(
         "# Written by `logbook setup`. Logbook queues each finished meeting here,\n\
-         # so a transcript waits for the main line like any heavy build.\n\
+         # so a transcript waits for the main line like any heavy build, while\n\
+         # the post-transcribe brief runs asynchronously without blocking.\n\
          \n\
-         [task.{key}]\n\
+         [task.{tx_key}]\n\
          label = \"logbook transcribe\"\n\
          description = \"a meeting into transcript.md\"\n\
          dir = \"~\"\n\
@@ -171,7 +175,17 @@ pub fn manifest(task: &str, logbook: &str) -> String {
          heavy = true\n\
          shelf = true\n\
          notify = \"failure\"\n\
-         steps = [{step}]\n"
+         steps = [{tx_step}]\n\
+         \n\
+         [task.{br_key}]\n\
+         label = \"logbook brief\"\n\
+         description = \"a transcript into brief.md\"\n\
+         dir = \"~\"\n\
+         tags = [\"logbook\"]\n\
+         heavy = false\n\
+         shelf = true\n\
+         notify = \"failure\"\n\
+         steps = [{br_step}]\n"
     )
 }
 
@@ -203,14 +217,25 @@ mod tests {
 
     #[test]
     fn manifest_is_valid_toml() {
-        let m = manifest("logbook-transcribe", "/home/n/.local/bin/logbook");
+        let m = manifest(
+            "logbook-transcribe",
+            "logbook-brief",
+            "/home/n/.local/bin/logbook",
+        );
         let v: toml::Value = toml::from_str(&m).unwrap();
         let t = &v["task"]["logbook-transcribe"];
         assert_eq!(t["heavy"].as_bool(), Some(true));
-        let step = t["steps"][0].as_str().unwrap();
+        let tx_step = t["steps"][0].as_str().unwrap();
         assert!(
-            step.ends_with("'/home/n/.local/bin/logbook' transcribe '{dir}'"),
-            "{step}"
+            tx_step.ends_with("'/home/n/.local/bin/logbook' transcribe '{dir}'"),
+            "{tx_step}"
+        );
+        let b = &v["task"]["logbook-brief"];
+        assert_eq!(b["heavy"].as_bool(), Some(false));
+        let br_step = b["steps"][0].as_str().unwrap();
+        assert!(
+            br_step.ends_with("'/home/n/.local/bin/logbook' brief '{dir}'"),
+            "{br_step}"
         );
     }
 
@@ -221,17 +246,18 @@ mod tests {
             "/home/n/my bin/log\"book",
             "/home/o'neil/logbook",
         ] {
-            let m = manifest("logbook transcribe", exe);
+            let m = manifest("logbook transcribe", "logbook brief", exe);
             let v: toml::Value = toml::from_str(&m).unwrap_or_else(|e| panic!("{e}: {m}"));
             assert!(v["task"]["logbook transcribe"]["steps"][0].is_str());
+            assert!(v["task"]["logbook brief"]["steps"][0].is_str());
         }
         assert_eq!(
-            step("/home/o'neil/logbook", false),
+            step("/home/o'neil/logbook", "transcribe", false),
             r"'/home/o'\''neil/logbook' transcribe '{dir}'"
         );
         assert_eq!(
-            step(r"C:\bin\logbook.exe", true),
-            r"& 'C:\bin\logbook.exe' transcribe '{dir}'"
+            step(r"C:\bin\logbook.exe", "brief", true),
+            r"& 'C:\bin\logbook.exe' brief '{dir}'"
         );
     }
 
@@ -239,9 +265,7 @@ mod tests {
     #[cfg(unix)]
     fn a_folder_name_cannot_leave_its_quotes() {
         let dir = "/tmp/it's $(touch /tmp/no) `no`";
-        let cmd = step("printf", false)
-            .replace(" transcribe", " %s")
-            .replace("{dir}", &dir_param(dir));
+        let cmd = step("printf", "%s", false).replace("{dir}", &dir_param(dir));
         let out = std::process::Command::new("sh")
             .args(["-c", &cmd])
             .output()

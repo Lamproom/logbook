@@ -232,6 +232,15 @@ pub fn queue_file() -> PathBuf {
     state_dir().join("queue.json")
 }
 
+/// Meetings waiting for a post-transcribe brief.
+pub fn brief_queue_file() -> PathBuf {
+    state_dir().join("brief-queue.json")
+}
+
+pub fn brief_log() -> PathBuf {
+    state_dir().join("brief.log")
+}
+
 pub fn board_log() -> PathBuf {
     state_dir().join("board.log")
 }
@@ -262,6 +271,32 @@ pub fn voxtype_history_dir() -> PathBuf {
         .unwrap_or_else(|| home().join(".local/share"))
         .join("voxtype")
         .join("history")
+}
+
+/// Timetable's socket (its `timetable.port` file on Windows), as Timetable
+/// itself finds it.
+pub fn timetable_socket() -> PathBuf {
+    let name = if cfg!(windows) {
+        "timetable.port"
+    } else {
+        "timetable.sock"
+    };
+    if let Some(d) = env_dir("TIMETABLE_RUNTIME_DIR") {
+        return d.join(name);
+    }
+    #[cfg(windows)]
+    {
+        local_app_data().join("timetable").join("run").join(name)
+    }
+    #[cfg(unix)]
+    {
+        if let Some(d) = xdg_runtime() {
+            return d.join("timetable").join(name);
+        }
+        let base = env_dir("TMPDIR").unwrap_or_else(|| PathBuf::from("/tmp"));
+        base.join(format!("timetable-{}", unsafe { libc::getuid() }))
+            .join(name)
+    }
 }
 
 /// Switchyard's socket (its `yard.port` file on Windows), as Switchyard

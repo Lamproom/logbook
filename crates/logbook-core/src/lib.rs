@@ -15,6 +15,7 @@ pub mod plan;
 pub mod protocol;
 pub mod text;
 pub mod time;
+pub mod timetable;
 pub mod transport;
 pub mod voxtype;
 pub mod waybar;

@@ -63,10 +63,48 @@ struct CTm {
     tm_isdst: i32,
 }
 
+#[cfg(unix)]
+fn gmtime(secs: i64) -> Tm {
+    let secs = secs as libc::time_t;
+    // SAFETY: tm is plain data, and gmtime_r writes only into it.
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::gmtime_r(&secs, &mut tm);
+    }
+    Tm {
+        sec: tm.tm_sec,
+        min: tm.tm_min,
+        hour: tm.tm_hour,
+        mday: tm.tm_mday,
+        mon: tm.tm_mon,
+        year: tm.tm_year,
+        wday: tm.tm_wday,
+    }
+}
+
 #[cfg(windows)]
 extern "C" {
     fn _localtime64_s(tm: *mut CTm, t: *const i64) -> i32;
+    fn _gmtime64_s(tm: *mut CTm, t: *const i64) -> i32;
     fn _mktime64(tm: *mut CTm) -> i64;
+}
+
+#[cfg(windows)]
+fn gmtime(secs: i64) -> Tm {
+    let mut tm = CTm::default();
+    // SAFETY: both pointers are valid for the call.
+    unsafe {
+        _gmtime64_s(&mut tm, &secs);
+    }
+    Tm {
+        sec: tm.tm_sec,
+        min: tm.tm_min,
+        hour: tm.tm_hour,
+        mday: tm.tm_mday,
+        mon: tm.tm_mon,
+        year: tm.tm_year,
+        wday: tm.tm_wday,
+    }
 }
 
 #[cfg(windows)]
@@ -328,6 +366,40 @@ pub fn when(t: f64, now: f64) -> String {
     }
 }
 
+/// `2026-12-24`, in local time.
+pub fn date_ymd(t: f64) -> String {
+    let l = local(t);
+    format!("{:04}-{:02}-{:02}", l.year, l.month, l.day)
+}
+
+/// `2026-12-24T10:02:07-06:00` (or `Z` when UTC offset is zero).
+pub fn iso8601(t: f64) -> String {
+    let secs = t.floor() as i64;
+    let l = localtime(secs);
+    let g = gmtime(secs);
+    let l_days = days_from_civil(l.year as i64 + 1900, (l.mon + 1) as u32, l.mday as u32);
+    let g_days = days_from_civil(g.year as i64 + 1900, (g.mon + 1) as u32, g.mday as u32);
+    let l_sec = l_days * 86400 + l.hour as i64 * 3600 + l.min as i64 * 60 + l.sec as i64;
+    let g_sec = g_days * 86400 + g.hour as i64 * 3600 + g.min as i64 * 60 + g.sec as i64;
+    let off_min = (l_sec - g_sec) / 60;
+    let stamp = format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        l.year + 1900,
+        l.mon + 1,
+        l.mday,
+        l.hour,
+        l.min,
+        l.sec
+    );
+    if off_min == 0 {
+        format!("{stamp}Z")
+    } else {
+        let sign = if off_min >= 0 { '+' } else { '-' };
+        let abs = off_min.unsigned_abs();
+        format!("{stamp}{sign}{:02}:{:02}", abs / 60, abs % 60)
+    }
+}
+
 /// `Wed 11 Nov 2026 10:02`, for a transcript's heading.
 pub fn long(t: f64) -> String {
     let l = local(t);
@@ -412,5 +484,8 @@ mod tests {
         assert_eq!(when(now - 86400.0, now), "yesterday 09:00");
         assert_eq!(when(now - 2.0 * 86400.0, now), "Mon 9 Nov 09:00");
         assert_eq!(long(now), "Wed 11 Nov 2026 09:00");
+        assert_eq!(date_ymd(now), "2026-11-11");
+        let iso = iso8601(now + 0.7);
+        assert_eq!(rfc3339(&iso), Some(now));
     }
 }

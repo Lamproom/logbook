@@ -162,6 +162,58 @@ pub fn tail_level(path: &Path, secs: f64) -> Option<f64> {
     Some(level(&buf))
 }
 
+/// Multi-bar loudness envelope over the last `window_secs` of a 16-bit WAV,
+/// split into `bars` equal buckets (0..1 each). Empty when unreadable.
+pub fn tail_levels(path: &Path, bars: usize, window_secs: f64) -> Vec<f64> {
+    if bars == 0 {
+        return vec![];
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let Ok(meta) = f.metadata() else {
+        return vec![];
+    };
+    let len = meta.len();
+    let mut head = vec![0u8; 4096.min(len as usize)];
+    if f.read_exact(&mut head).is_err() {
+        return vec![];
+    }
+    let Some(w) = parse_wav(&head, len) else {
+        return vec![];
+    };
+    if w.bits != 16 {
+        return vec![];
+    }
+    let want = ((window_secs * w.bytes_per_sec() as f64) as u64).min(w.data_len);
+    let want = want - want % 2;
+    if want == 0 {
+        return vec![0.0; bars];
+    }
+    if f.seek(SeekFrom::Start(w.data_at + w.data_len - want))
+        .is_err()
+    {
+        return vec![];
+    }
+    let mut buf = vec![0u8; want as usize];
+    if f.read_exact(&mut buf).is_err() {
+        return vec![];
+    }
+    let samples = buf.len() / 2;
+    let bucket_samples = (samples / bars).max(1);
+    (0..bars)
+        .map(|i| {
+            let a = (i * bucket_samples).min(samples) * 2;
+            let b = if i + 1 == bars {
+                samples * 2
+            } else {
+                ((i + 1) * bucket_samples).min(samples) * 2
+            };
+            level(&buf[a..b])
+        })
+        .collect()
+}
+
 /// RMS of little-endian 16-bit samples, on a curve.
 pub fn level(pcm: &[u8]) -> f64 {
     let n = pcm.len() / 2;
