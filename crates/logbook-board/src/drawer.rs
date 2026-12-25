@@ -11,8 +11,9 @@ use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
 use logbook_core::config::Config;
+use logbook_core::library::{Mark, MarkKind};
 use logbook_core::model::{
-    Dictated, Dictation, Job, JobState, Kind, Lamp, Recording, Snapshot, Transcript,
+    BriefState, Dictated, Dictation, Job, JobState, Kind, Lamp, Recording, Snapshot, Transcript,
 };
 use logbook_core::protocol::{Event, Request, What};
 use logbook_core::time::{clock, length, when};
@@ -52,6 +53,9 @@ const KEYBOARD: &str = "\u{f030c}";
 const PAUSE: &str = "\u{f03e4}";
 const RESUME: &str = "\u{f040a}";
 const SEARCH: &str = "\u{f0349}";
+const NOTE: &str = "\u{f03eb}";
+const PLUS: &str = "\u{f0415}";
+const SEND: &str = "\u{f048a}";
 
 /// Logbook's own widgets, over bar-anchor's look.
 const APP_CSS: &str = include_str!("style.css");
@@ -153,9 +157,17 @@ fn copy_file(path: &str) -> Result<(), String> {
 fn live_sig(s: &Snapshot) -> String {
     format!(
         "{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
-        s.meeting
-            .as_ref()
-            .map(|m| (&m.dir, m.chunk, &m.marks, &m.source, m.stopping)),
+        s.meeting.as_ref().map(|m| {
+            (
+                &m.dir,
+                m.chunk,
+                &m.marks,
+                &m.title,
+                &m.calendar_summary,
+                &m.source,
+                m.stopping,
+            )
+        }),
         s.screen.as_ref().map(|x| (&x.path, x.phase)),
         s.saving.iter().map(|x| &x.path).collect::<Vec<_>>(),
         s.dictation,
@@ -163,6 +175,50 @@ fn live_sig(s: &Snapshot) -> String {
         s.others().next().is_some(),
         s.mic_known
     )
+}
+
+/// Runs a `logbook` subcommand and captures stderr on failure.
+fn run_logbook_wait(args: &[&str]) -> Result<(), String> {
+    let out = std::process::Command::new(logbook_bin())
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| format!("cannot run logbook: {e}"))?;
+    if out.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim();
+        Err(if msg.is_empty() {
+            format!("logbook {} exited with {}", args.join(" "), out.status)
+        } else {
+            msg.to_string()
+        })
+    }
+}
+
+fn marks_well(marks: &[Mark]) -> gtk::Box {
+    let well = gtk::Box::new(gtk::Orientation::Vertical, 3);
+    well.add_css_class("marks-well");
+    let skip = marks.len().saturating_sub(4);
+    for m in marks.iter().skip(skip) {
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        line.append(&label(&clock(m.at), &["mark-ts"]));
+        if m.kind != MarkKind::Mark {
+            line.append(&label(m.kind.as_str(), &["mark-kind"]));
+        }
+        let txt = m
+            .note
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("(bookmark)");
+        let l = label(txt, &["mark-line"]);
+        l.set_hexpand(true);
+        l.set_ellipsize(gtk::pango::EllipsizeMode::End);
+        line.append(&l);
+        well.append(&line);
+    }
+    well
 }
 
 /// The header's color for the lamp: on air and dictation are red, saving
@@ -210,6 +266,15 @@ pub struct Board {
     notice: Notice,
     tabs: Tabs<usize>,
     pages: gtk::Stack,
+    mode_stack: gtk::Stack,
+
+    note_time_lbl: gtk::Label,
+    note_kind_btn: gtk::Button,
+    note_entry: gtk::Entry,
+    note_kind: Cell<MarkKind>,
+    frozen_at: Cell<Option<f64>>,
+    inline_kind: Cell<MarkKind>,
+    inline_entry: RefCell<Option<gtk::Entry>>,
 
     live: gtk::Box,
     others: gtk::Box,
@@ -303,9 +368,47 @@ impl Board {
         panel.append(&pages);
         panel.append(footer.widget());
 
+        // Anchored quick-note popover sharing the resident layer-shell Drawer.
+        let note_panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
+        note_panel.add_css_class("panel");
+        note_panel.add_css_class("note-popover");
+        let note_head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let note_title = label("MARK WITH NOTE", &["t-label"]);
+        note_title.set_hexpand(true);
+        let note_time_lbl = label("00:00:00", &["mark-ts"]);
+        note_head.append(&note_title);
+        note_head.append(&note_time_lbl);
+        note_panel.append(&note_head);
+
+        let note_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+        let note_kind_btn = gtk::Button::with_label("mark");
+        note_kind_btn.add_css_class("tag-chip");
+        note_kind_btn.set_focus_on_click(false);
+        note_kind_btn.set_tooltip_text(Some("Cycle mark kind (Tab / Shift+Tab)"));
+        let note_entry = gtk::Entry::new();
+        note_entry.add_css_class("note-entry");
+        note_entry.set_hexpand(true);
+        note_entry.set_placeholder_text(Some("Short aside at the frozen timestamp..."));
+        let note_save = button(PLUS, "Save", &["primary"]);
+        note_row.append(&note_kind_btn);
+        note_row.append(&note_entry);
+        note_row.append(&note_save);
+        note_panel.append(&note_row);
+
+        let note_footer = Footer::new();
+        note_footer.set_hints(&[("Tab", "tag"), ("Enter", "save"), ("Esc", "cancel")]);
+        note_panel.append(note_footer.widget());
+
+        let mode_stack = gtk::Stack::new();
+        mode_stack.set_vhomogeneous(false);
+        mode_stack.set_transition_type(gtk::StackTransitionType::None);
+        mode_stack.add_named(&panel, Some("drawer"));
+        mode_stack.add_named(&note_panel, Some("note"));
+        mode_stack.set_visible_child_name("drawer");
+
         let shell = shell::Drawer::new(
             app,
-            &panel,
+            &mode_stack,
             Options {
                 layer,
                 plain_size: (cfg.drawer.width as i32 + 80, 760),
@@ -332,6 +435,14 @@ impl Board {
             notice,
             tabs,
             pages,
+            mode_stack,
+            note_time_lbl,
+            note_kind_btn,
+            note_entry,
+            note_kind: Cell::new(MarkKind::Mark),
+            frozen_at: Cell::new(None),
+            inline_kind: Cell::new(MarkKind::Mark),
+            inline_entry: RefCell::new(None),
             live,
             others,
             work,
@@ -349,6 +460,20 @@ impl Board {
             app: app.clone(),
             tx,
         });
+        {
+            let w = Rc::downgrade(&d);
+            d.note_kind_btn.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.cycle_note_kind(false);
+                }
+            });
+            let w = Rc::downgrade(&d);
+            note_save.connect_clicked(move |_| {
+                if let Some(b) = w.upgrade() {
+                    b.submit_note_popover();
+                }
+            });
+        }
         d.connect();
         d
     }
@@ -409,7 +534,7 @@ impl Board {
         }
     }
 
-    /// Copies a transcript, off the main thread.
+    /// Copies a transcript (or other file), off the main thread.
     fn copy(&self, path: &str) {
         let (tx, path) = (self.tx.clone(), path.to_string());
         std::thread::spawn(move || {
@@ -417,6 +542,53 @@ impl Board {
                 let _ = tx.send_blocking(Msg::Problem(e));
             }
         });
+    }
+
+    /// Runs a `logbook` CLI action (e.g. `copy --for-agent`, `sync-append`)
+    /// off the main thread and surfaces any error in the notice strip.
+    fn run_cli(&self, args: Vec<String>) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(e) = run_logbook_wait(&refs) {
+                let _ = tx.send_blocking(Msg::Problem(e));
+            }
+        });
+    }
+
+    fn cycle_note_kind(&self, back: bool) {
+        let next = if back {
+            self.note_kind.get().prev()
+        } else {
+            self.note_kind.get().next()
+        };
+        self.note_kind.set(next);
+        self.note_kind_btn.set_label(next.as_str());
+    }
+
+    fn submit_note_popover(self: &Rc<Self>) {
+        let text = self.note_entry.text().trim().to_string();
+        let note = (!text.is_empty()).then_some(text);
+        let kind = Some(self.note_kind.get());
+        let at = self.frozen_at.get();
+        self.ask(Request::Mark { note, kind, at });
+        self.note_entry.set_text("");
+        self.frozen_at.set(None);
+        self.hide(Close::Asked);
+    }
+
+    fn open_note(self: &Rc<Self>, anchor: Option<Anchor>, at: f64) {
+        self.frozen_at.set(Some(at));
+        self.note_kind.set(MarkKind::Mark);
+        self.note_kind_btn.set_label(MarkKind::Mark.as_str());
+        self.note_time_lbl.set_label(&clock(at));
+        self.note_entry.set_text("");
+        let cfg = self.cfg.borrow().clone();
+        self.mode_stack.set_visible_child_name("note");
+        self.shell
+            .set_geometry(392.0, cfg.drawer.max_height, cfg.drawer.gap);
+        self.shell.open(anchor, |_| {});
+        self.note_entry.grab_focus();
     }
 
     /// Runs a `voxtype history` command that changes whether or how history
@@ -513,6 +685,7 @@ impl Board {
             }
             Msg::Quit => self.quit(),
             Msg::Event(Event::Show { anchor }) => self.show(anchor),
+            Msg::Event(Event::PromptMark { anchor, at }) => self.open_note(anchor, at),
             Msg::Event(Event::Toggle { anchor }) => match self.shell.toggle(true) {
                 ToggleAction::Hide => self.hide(Close::Asked),
                 ToggleAction::Open | ToggleAction::Switch => self.show(anchor),
@@ -534,6 +707,35 @@ impl Board {
     }
 
     fn key(self: &Rc<Self>, p: Press) -> glib::Propagation {
+        let in_note = self.mode_stack.visible_child_name().as_deref() == Some("note");
+        if in_note {
+            return match p.key {
+                gdk::Key::Escape => {
+                    self.hide(Close::Escape);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Tab => {
+                    self.cycle_note_kind(false);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::ISO_Left_Tab => {
+                    self.cycle_note_kind(true);
+                    glib::Propagation::Stop
+                }
+                gdk::Key::Return | gdk::Key::KP_Enter => {
+                    self.submit_note_popover();
+                    glib::Propagation::Stop
+                }
+                _ => glib::Propagation::Proceed,
+            };
+        }
+        if p.in_entry {
+            if p.key == gdk::Key::Escape {
+                self.hide(Close::Escape);
+                return glib::Propagation::Stop;
+            }
+            return glib::Propagation::Proceed;
+        }
         let nav = p.nav(NavKeys {
             tabs: self.tabs.count(),
             ..Default::default()
@@ -569,7 +771,19 @@ impl Board {
                     });
                 }
             }
-            gdk::Key::m => self.ask(Request::Mark),
+            gdk::Key::m => self.ask(Request::Mark {
+                note: None,
+                kind: None,
+                at: None,
+            }),
+            gdk::Key::n => {
+                if let Some(entry) = self.inline_entry.borrow().as_ref() {
+                    self.select(0);
+                    entry.grab_focus();
+                } else if snap.as_ref().is_some_and(|s| s.meeting.is_some()) {
+                    self.ask(Request::PromptMark { anchor: None });
+                }
+            }
             gdk::Key::s => {
                 if snap.as_ref().is_some_and(|s| s.screen.is_some()) {
                     self.ask(Request::Stop {
@@ -585,6 +799,10 @@ impl Board {
     }
 
     fn show(self: &Rc<Self>, anchor: Option<Anchor>) {
+        let cfg = self.cfg.borrow().clone();
+        self.mode_stack.set_visible_child_name("drawer");
+        self.shell
+            .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
         self.shell.open(anchor, |opening| {
             if opening == Opening::Fresh {
                 self.select(0);
@@ -743,11 +961,16 @@ impl Board {
         clear(&self.live);
         let mut clocks = vec![];
         *self.meter_path.borrow_mut() = None;
+        *self.inline_entry.borrow_mut() = None;
 
         if let Some(m) = &s.meeting {
             let c = card(&["live", "stop"]);
+            let heading = match &m.title {
+                Some(t) => format!("{t} \u{b7} chunk {} \u{b7} {}", m.chunk, m.source),
+                None => format!("Meeting \u{b7} chunk {} \u{b7} {}", m.chunk, m.source),
+            };
             c.append(&lab_row(
-                &format!("Meeting \u{b7} chunk {} \u{b7} {}", m.chunk, m.source),
+                &heading,
                 if m.stopping {
                     "stopping"
                 } else if s.dnd_held {
@@ -756,6 +979,11 @@ impl Board {
                     ""
                 },
             ));
+            if let Some(cal) = &m.calendar_summary {
+                let pill_row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                pill_row.append(&label(cal, &["cal-pill"]));
+                c.append(&pill_row);
+            }
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 12);
             let big = label(&clock(self.now() - m.started), &["big", "stop"]);
             big.set_hexpand(true);
@@ -772,15 +1000,53 @@ impl Board {
             row.append(&self.meter.area);
             *self.meter_path.borrow_mut() = Some(m.chunk_path.clone());
             c.append(&row);
-            if let Some(last) = m.marks.last() {
-                c.append(&label(
-                    &format!(
-                        "{} \u{b7} last at {}",
-                        plural(m.marks.len() as u32, "mark"),
-                        clock(*last)
-                    ),
-                    &["dim"],
-                ));
+
+            if !m.stopping {
+                let qrow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let tag_btn = gtk::Button::with_label(self.inline_kind.get().as_str());
+                tag_btn.add_css_class("tag-chip");
+                tag_btn.set_focus_on_click(false);
+                tag_btn.set_tooltip_text(Some("Cycle mark kind"));
+                let tag_ref = tag_btn.clone();
+                self.bind(&tag_btn, move |d| {
+                    let next = d.inline_kind.get().next();
+                    d.inline_kind.set(next);
+                    tag_ref.set_label(next.as_str());
+                });
+                let entry = gtk::Entry::new();
+                entry.add_css_class("note-entry");
+                entry.set_hexpand(true);
+                entry.set_placeholder_text(Some("Quick note aside (press n)..."));
+                let submit_entry: Rc<dyn Fn()> = Rc::new({
+                    let w = Rc::downgrade(self);
+                    let e_ref = entry.clone();
+                    move || {
+                        let Some(d) = w.upgrade() else { return };
+                        let txt = e_ref.text().trim().to_string();
+                        let note = (!txt.is_empty()).then_some(txt);
+                        let kind = Some(d.inline_kind.get());
+                        d.ask(Request::Mark {
+                            note,
+                            kind,
+                            at: None,
+                        });
+                        e_ref.set_text("");
+                    }
+                });
+                let submit_on_activate = Rc::clone(&submit_entry);
+                entry.connect_activate(move |_| submit_on_activate());
+                let add = button(PLUS, "", &["flat-chip", "icon"]);
+                add.set_tooltip_text(Some("Add mark with note"));
+                add.connect_clicked(move |_| submit_entry());
+                qrow.append(&tag_btn);
+                qrow.append(&entry);
+                qrow.append(&add);
+                c.append(&qrow);
+                *self.inline_entry.borrow_mut() = Some(entry);
+            }
+
+            if !m.marks.is_empty() {
+                c.append(&marks_well(&m.marks));
             }
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             btns.add_css_class("actions");
@@ -791,9 +1057,18 @@ impl Board {
                 })
             });
             let mark = button(FLAG, "Mark", &[]);
-            mark.set_tooltip_text(Some("A heading in the transcript at this moment (m)"));
-            self.bind(&mark, |d| d.ask(Request::Mark));
-            for b in [&stop, &mark] {
+            mark.set_tooltip_text(Some("Drop a quick mark at this moment (m)"));
+            self.bind(&mark, |d| {
+                d.ask(Request::Mark {
+                    note: None,
+                    kind: None,
+                    at: None,
+                })
+            });
+            let note = button(NOTE, "Note", &[]);
+            note.set_tooltip_text(Some("Open the quick-note popover (n)"));
+            self.bind(&note, |d| d.ask(Request::PromptMark { anchor: None }));
+            for b in [&stop, &mark, &note] {
                 b.set_sensitive(!m.stopping);
                 btns.append(b);
             }
@@ -1015,17 +1290,26 @@ impl Board {
         row.append(&label(glyph, &["glyph", "kind"]));
         let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
         text.set_hexpand(true);
-        let title = label(
-            &format!("{kind} \u{b7} {}", when(r.started, now)),
-            &["title"],
-        );
+        let heading = match (&r.kind, &r.title) {
+            (Kind::Meeting, Some(t)) => format!("{t} \u{b7} {}", when(r.started, now)),
+            _ => format!("{kind} \u{b7} {}", when(r.started, now)),
+        };
+        let title = label(&heading, &["title"]);
         title.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.append(&title);
         let mut sub = vec![length(r.length)];
         match r.kind {
             Kind::Meeting => {
                 if r.marks > 0 {
-                    sub.push(plural(r.marks, "mark"));
+                    if r.noted_marks > 0 {
+                        sub.push(format!(
+                            "{} ({} noted)",
+                            plural(r.marks, "mark"),
+                            r.noted_marks
+                        ));
+                    } else {
+                        sub.push(plural(r.marks, "mark"));
+                    }
                 }
                 sub.push(
                     match r.transcript {
@@ -1037,22 +1321,76 @@ impl Board {
                     }
                     .into(),
                 );
+                if r.followups > 0 {
+                    sub.push(plural(r.followups, "follow-up"));
+                }
             }
             Kind::Screen => sub.push(file_name(&r.path)),
         }
         let s = label(&sub.join(" \u{b7} "), &["dim", "small"]);
         s.set_ellipsize(gtk::pango::EllipsizeMode::End);
         text.append(&s);
+        if r.kind == Kind::Meeting {
+            let badge = match r.brief {
+                BriefState::Ready => Some(("brief ready", "badge-ready")),
+                BriefState::Queued => Some(("brief queued", "badge-wait")),
+                BriefState::Running => Some(("briefing", "badge-wait")),
+                BriefState::Failed => Some(("brief failed", "badge-fail")),
+                BriefState::None => None,
+            };
+            if let Some((btxt, bcls)) = badge {
+                text.append(&label(btxt, &[bcls]));
+            }
+        }
         row.append(&text);
 
         let path = r.path.clone();
         match r.kind {
             Kind::Meeting => {
-                if let Some(tp) = r.transcript_path.clone() {
-                    let b = button(COPY, "Copy", &["flat-chip"]);
-                    b.set_tooltip_text(Some("Copy the transcript"));
-                    self.bind(&b, move |d| d.copy(&tp));
+                if r.transcript == Transcript::Ready {
+                    let b = button(COPY, "Agent", &["flat-chip"]);
+                    b.set_tooltip_text(Some("Copy agent handoff packet"));
+                    let p = path.clone();
+                    self.bind(&b, move |d| {
+                        d.run_cli(vec!["copy".into(), p.clone(), "--for-agent".into()])
+                    });
                     row.append(&b);
+
+                    if let Some(bp) = r.brief_path.clone() {
+                        let b = button(DOC, "Brief", &["flat-chip"]);
+                        b.set_tooltip_text(Some("Copy brief.md"));
+                        self.bind(&b, move |d| d.copy(&bp));
+                        row.append(&b);
+                    }
+                    if let Some(tp) = r.transcript_path.clone() {
+                        let b = button(COPY, "Raw", &["flat-chip"]);
+                        b.set_tooltip_text(Some("Copy raw transcript.md"));
+                        self.bind(&b, move |d| d.copy(&tp));
+                        row.append(&b);
+                    }
+                    if r.brief_path.is_some() && r.sync_note_target.is_some() {
+                        let b = button(SEND, "Sync +", &["flat-chip"]);
+                        b.set_tooltip_text(Some("Append brief bullets to sync note"));
+                        let p = path.clone();
+                        self.bind(&b, move |d| {
+                            d.run_cli(vec!["sync-append".into(), p.clone()])
+                        });
+                        row.append(&b);
+                    } else if matches!(r.brief, BriefState::None | BriefState::Failed) {
+                        let b = button(
+                            NOTE,
+                            if r.brief == BriefState::Failed {
+                                "Retry brief"
+                            } else {
+                                "Brief"
+                            },
+                            &["flat-chip"],
+                        );
+                        b.set_tooltip_text(Some("Queue post-transcribe brief"));
+                        let p = path.clone();
+                        self.bind(&b, move |d| d.ask(Request::QueueBrief { dir: p.clone() }));
+                        row.append(&b);
+                    }
                 } else if matches!(r.transcript, Transcript::Missing | Transcript::Failed) {
                     let b = button(DOC, "Transcribe", &["flat-chip"]);
                     let p = path.clone();
@@ -1089,12 +1427,16 @@ impl Board {
             .take(n)
             .map(|r| {
                 format!(
-                    "{}:{}:{:?}:{}:{}",
+                    "{}:{:?}:{:?}:{:?}:{}:{}:{}:{}:{:?}",
                     r.path,
-                    r.length.round(),
+                    r.title,
                     r.transcript,
+                    r.brief,
                     r.marks,
-                    when(r.started, t)
+                    r.noted_marks,
+                    r.followups,
+                    r.length.round(),
+                    (r.sync_note_target.as_deref(), when(r.started, t))
                 )
             })
             .collect::<Vec<_>>()
@@ -1155,7 +1497,12 @@ impl Board {
     }
 
     fn render_transcripts(self: &Rc<Self>, s: &Snapshot) {
-        let sig = format!("{:?}|{}", s.jobs, Self::list_sig(s, usize::MAX));
+        let sig = format!(
+            "{:?}|{:?}|{}",
+            s.jobs,
+            s.brief_jobs,
+            Self::list_sig(s, usize::MAX)
+        );
         if self.sigs.borrow()[5] == sig {
             return;
         }
@@ -1168,6 +1515,16 @@ impl Board {
             .collect();
         let waiting: Vec<&Job> = s
             .jobs
+            .iter()
+            .filter(|j| j.state != JobState::Failed)
+            .collect();
+        let b_failed: Vec<&Job> = s
+            .brief_jobs
+            .iter()
+            .filter(|j| j.state == JobState::Failed)
+            .collect();
+        let b_waiting: Vec<&Job> = s
+            .brief_jobs
             .iter()
             .filter(|j| j.state != JobState::Failed)
             .collect();
@@ -1233,6 +1590,73 @@ impl Board {
                 b.set_tooltip_text(Some("Dismiss"));
                 let dir = j.dir.clone();
                 self.bind(&b, move |d| d.ask(Request::Forget { dir: dir.clone() }));
+                row.append(&b);
+                self.transcripts.append(&row);
+            }
+        }
+        if !b_waiting.is_empty() {
+            self.transcripts.append(&lab_row(
+                "Briefs in progress",
+                &plural(b_waiting.len() as u32, "meeting"),
+            ));
+            for j in b_waiting {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                row.add_css_class("row");
+                row.append(&label(NOTE, &["glyph", "caution"]));
+                let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                text.set_hexpand(true);
+                text.append(&label(
+                    &format!("Brief \u{b7} {}", file_name(&j.dir)),
+                    &["title"],
+                ));
+                let what = match (j.state, &j.behind) {
+                    (JobState::Running, Some(b)) => format!("waiting for {b}"),
+                    (JobState::Running, None) => "generating brief".into(),
+                    _ => "queued".into(),
+                };
+                text.append(&label(&what, &["dim", "small"]));
+                row.append(&text);
+                if j.state == JobState::Queued {
+                    let b = button(CLOSE, "", &["flat-chip", "icon"]);
+                    b.set_tooltip_text(Some("Take brief off the queue"));
+                    let dir = j.dir.clone();
+                    self.bind(&b, move |d| {
+                        d.ask(Request::ForgetBrief { dir: dir.clone() })
+                    });
+                    row.append(&b);
+                }
+                self.transcripts.append(&row);
+            }
+        }
+        if !b_failed.is_empty() {
+            self.transcripts.append(&lab_row("Failed briefs", ""));
+            for j in b_failed {
+                let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
+                row.add_css_class("row");
+                row.append(&label(NOTE, &["glyph", "stop"]));
+                let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
+                text.set_hexpand(true);
+                text.append(&label(
+                    &format!("Brief \u{b7} {}", file_name(&j.dir)),
+                    &["title"],
+                ));
+                let e = wrapped(
+                    j.error.as_deref().unwrap_or("failed"),
+                    &["dim", "small"],
+                    None,
+                );
+                text.append(&e);
+                row.append(&text);
+                let b = button(RETRY, "Retry brief", &["flat-chip"]);
+                let dir = j.dir.clone();
+                self.bind(&b, move |d| d.ask(Request::QueueBrief { dir: dir.clone() }));
+                row.append(&b);
+                let b = button(CLOSE, "", &["flat-chip", "icon"]);
+                b.set_tooltip_text(Some("Dismiss"));
+                let dir = j.dir.clone();
+                self.bind(&b, move |d| {
+                    d.ask(Request::ForgetBrief { dir: dir.clone() })
+                });
                 row.append(&b);
                 self.transcripts.append(&row);
             }
@@ -1490,7 +1914,15 @@ mod tests {
                 ..Default::default()
             }),
             meeting(Meeting {
-                marks: vec![3.0],
+                marks: vec![Mark::bare(3.0)],
+                ..Default::default()
+            }),
+            meeting(Meeting {
+                title: Some("Athena Cutover".into()),
+                ..Default::default()
+            }),
+            meeting(Meeting {
+                calendar_summary: Some("10:00-10:45 \u{b7} 4 people".into()),
                 ..Default::default()
             }),
         ];

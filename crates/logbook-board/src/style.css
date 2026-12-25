@@ -38,6 +38,77 @@ progressbar.prog progress {
 .row .title { font-size: 13px; }
 button.flat-chip.icon { padding: 2px 7px; }
 
+/* ---- quick-note popover & inline marks ---- */
+.note-popover {
+  padding: 12px;
+}
+.note-entry {
+  background: @ba_well;
+  color: @ba_fg;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 5px 8px;
+  font-size: 12.5px;
+}
+.note-entry:focus-within {
+  border-color: @ba_accent;
+}
+.cal-pill {
+  color: @ba_accent;
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 2px 7px;
+  font-size: 11px;
+}
+.badge-ready {
+  color: @ba_ok;
+  font-size: 10.5px;
+  font-weight: bold;
+}
+.badge-wait {
+  color: @ba_caution;
+  font-size: 10.5px;
+  font-weight: bold;
+}
+.badge-fail {
+  color: @ba_stop;
+  font-size: 10.5px;
+  font-weight: bold;
+}
+.marks-well {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+  padding: 6px 8px;
+}
+.mark-line {
+  font-size: 11.5px;
+  color: @ba_fg;
+}
+.mark-ts {
+  font-size: 11px;
+  color: @ba_caution;
+  font-feature-settings: "tnum";
+}
+.mark-kind {
+  font-size: 10.5px;
+  color: @ba_accent;
+  font-weight: bold;
+}
+button.tag-chip {
+  padding: 2px 8px;
+  font-size: 11px;
+  font-weight: bold;
+  color: @ba_accent;
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 6px;
+}
+button.tag-chip:hover {
+  border-color: @ba_accent;
+}
+
 /* ---- bar-anchor v0.7.0 scale presets ---- */
 window.drawer.scale-comfort .small { font-size: 12.5px; }
 window.drawer.scale-comfort .glyph { font-size: 16px; }
