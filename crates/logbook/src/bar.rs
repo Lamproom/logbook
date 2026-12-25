@@ -1,12 +1,13 @@
-//! The waybar line: one lamp for the mic. Dim while nothing listens, red
-//! with a running clock while Logbook records, red and pulsing while
-//! dictating, amber while a capture is saved or transcripts are made, and
-//! its own color while another app holds the mic. The first class is the
-//! state, so the bar's CSS colors it.
+//! The waybar/Gantry line: one lamp for the mic. Dim while nothing listens,
+//! red with a running clock while Logbook records (plus Gantry capsule actions,
+//! VU bars, and normalized mark ticks), red and pulsing while dictating, amber
+//! while a capture is saved or transcripts/briefs are made, and its own color
+//! while another app holds the mic. The first class is the state, so the
+//! bar's CSS colors it.
 
 use logbook_core::config::Config;
 use logbook_core::model::{Dictation, JobState, Lamp, Snapshot};
-use logbook_core::protocol::BarLine;
+use logbook_core::protocol::{BarAction, BarLine};
 use logbook_core::text::{clip, escape};
 use logbook_core::time::clock;
 
@@ -38,9 +39,19 @@ fn tooltip(s: &Snapshot) -> String {
             1 => " \u{b7} 1 mark".into(),
             n => format!(" \u{b7} {n} marks"),
         };
+        let heading = match &m.title {
+            Some(title) => format!(
+                "{} {}",
+                if m.stopping { "Stopping" } else { "Recording" },
+                clip(title, 48)
+            ),
+            None => format!(
+                "{} a meeting",
+                if m.stopping { "Stopping" } else { "Recording" }
+            ),
+        };
         t.push(format!(
-            "{} a meeting \u{b7} {} \u{b7} chunk {}{marks}",
-            if m.stopping { "Stopping" } else { "Recording" },
+            "{heading} \u{b7} {} \u{b7} chunk {}{marks}",
             clock(s.now - m.started),
             m.chunk
         ));
@@ -88,6 +99,28 @@ fn tooltip(s: &Snapshot) -> String {
             if queued == 1 { "" } else { "s" }
         ));
     }
+    if let Some(j) = s.running_brief_job() {
+        let name = std::path::Path::new(&j.dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let mut line = format!("Briefing {name}");
+        if let Some(b) = &j.behind {
+            line.push_str(&format!(" \u{b7} waiting for {b}"));
+        }
+        t.push(line);
+    }
+    let brief_queued = s
+        .brief_jobs
+        .iter()
+        .filter(|j| j.state == JobState::Queued)
+        .count();
+    if brief_queued > 0 {
+        t.push(format!(
+            "{brief_queued} meeting{} queued for a brief",
+            if brief_queued == 1 { "" } else { "s" }
+        ));
+    }
     for u in s.others() {
         t.push(format!("{} has the mic open ({})", u.name, u.source));
     }
@@ -101,7 +134,7 @@ fn tooltip(s: &Snapshot) -> String {
     escape(&t.join("\n"))
 }
 
-pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
+pub fn line(s: &Snapshot, cfg: &Config, levels: &[f64]) -> BarLine {
     let b = &cfg.bar;
     let lamp = s.lamp;
     let (txt, mut class) = match lamp {
@@ -134,7 +167,11 @@ pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
             let w = match s.running_job() {
                 Some(j) if j.behind.is_some() => "queued".to_string(),
                 Some(j) if j.total > 0 => format!("{}/{}", (j.done + 1).min(j.total), j.total),
-                _ => "queued".into(),
+                Some(_) => "transcribing".to_string(),
+                None if s.pending_jobs() > 0 => "queued".to_string(),
+                None if s.running_brief_job().is_some() => "briefing".to_string(),
+                None if s.pending_brief_jobs() > 0 => "brief queued".to_string(),
+                None => "queued".to_string(),
             };
             (text(&b.icon_busy, &w), vec!["transcribing".into()])
         }
@@ -148,11 +185,72 @@ pub fn line(s: &Snapshot, cfg: &Config) -> BarLine {
     if lamp != Lamp::Mic && s.others().next().is_some() {
         class.push("shared".into());
     }
+    let (elapsed, levels_out, marks_out, marks_count, actions) = if let Some(m) = &s.meeting {
+        let dur = (s.now - m.started).max(1.0);
+        let norm_marks: Vec<f64> = m
+            .marks
+            .iter()
+            .map(|mk| (mk.at / dur).clamp(0.0, 1.0))
+            .collect();
+        let acts = if m.stopping {
+            vec![]
+        } else {
+            let n = m.marks.len();
+            vec![
+                BarAction {
+                    id: "mark".into(),
+                    icon: "flag".into(),
+                    label: (n > 0).then(|| n.to_string()),
+                    tooltip: Some("Drop quick mark".into()),
+                    cmd: "logbook mark".into(),
+                    tone: None,
+                },
+                BarAction {
+                    id: "note".into(),
+                    icon: "note".into(),
+                    label: None,
+                    tooltip: Some("Drop mark with note".into()),
+                    cmd: "logbook mark --prompt".into(),
+                    tone: None,
+                },
+                BarAction {
+                    id: "stop".into(),
+                    icon: "stop".into(),
+                    label: None,
+                    tooltip: Some("Stop meeting recording".into()),
+                    cmd: "logbook stop meeting".into(),
+                    tone: Some("red".into()),
+                },
+            ]
+        };
+        (
+            Some((s.now - m.started).max(0.0).round() as u64),
+            levels.to_vec(),
+            norm_marks,
+            Some(m.marks.len() as u32),
+            acts,
+        )
+    } else if let Some(x) = &s.screen {
+        (
+            Some((s.now - x.started).max(0.0).round() as u64),
+            vec![],
+            vec![],
+            None,
+            vec![],
+        )
+    } else {
+        (None, vec![], vec![], None, vec![])
+    };
     BarLine {
         text: txt,
         alt: lamp.as_str().into(),
         class,
         tooltip: tooltip(s),
+        elapsed,
+        levels: levels_out,
+        marks: marks_out,
+        marks_count,
+        actions,
     }
 }
 
@@ -163,13 +261,15 @@ pub fn offline() -> BarLine {
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "The Logbook daemon is not running".into(),
+        ..Default::default()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use logbook_core::model::{lamp, Job, Meeting, MicUser, Screen};
+    use logbook_core::library::Mark;
+    use logbook_core::model::{lamp, Job, JobKind, Meeting, MicUser, Screen};
 
     fn snap() -> Snapshot {
         Snapshot {
@@ -186,19 +286,22 @@ mod tests {
 
     #[test]
     fn off() {
-        let l = line(&with_lamp(snap()), &Config::default());
+        let l = line(&with_lamp(snap()), &Config::default(), &[]);
         assert_eq!(l.class, ["off"]);
         assert_eq!(l.text, Config::default().bar.icon_off);
         assert_eq!(l.tooltip, "Mic closed. No app is listening.");
+        assert!(l.actions.is_empty());
+        assert_eq!(l.elapsed, None);
     }
 
     #[test]
-    fn a_meeting_shows_its_clock() {
+    fn a_meeting_shows_its_clock_and_capsule_actions() {
         let mut s = snap();
         s.meeting = Some(Meeting {
             started: 10_000.0 - (41.0 * 60.0 + 12.0),
             chunk: 3,
-            marks: vec![1.0, 2.0],
+            marks: vec![Mark::bare(1236.0), Mark::bare(2000.0)],
+            title: Some("Athena Cutover".into()),
             ..Default::default()
         });
         s.mic.push(MicUser {
@@ -208,11 +311,35 @@ mod tests {
         });
         let mut cfg = Config::default();
         cfg.bar.icon_rec = "R".into();
-        let l = line(&with_lamp(s), &cfg);
+        let l = line(&with_lamp(s), &cfg, &[0.2, 0.7, 0.4, 0.9, 0.3]);
         assert_eq!(l.text, "R 00:41:12");
         assert_eq!(l.class, ["recording", "meeting", "shared"]);
+        assert_eq!(l.elapsed, Some(2472));
+        assert_eq!(l.levels, vec![0.2, 0.7, 0.4, 0.9, 0.3]);
+        assert_eq!(l.marks_count, Some(2));
+        assert_eq!(l.marks.len(), 2);
+        assert!((l.marks[0] - 0.5).abs() < 0.01);
+        assert_eq!(l.actions.len(), 3);
+        assert_eq!(l.actions[0].id, "mark");
+        assert_eq!(l.actions[0].label.as_deref(), Some("2"));
+        assert_eq!(l.actions[1].cmd, "logbook mark --prompt");
+        assert_eq!(l.actions[2].tone.as_deref(), Some("red"));
+        assert!(l.tooltip.contains("Recording Athena Cutover"));
         assert!(l.tooltip.contains("chunk 3 \u{b7} 2 marks"));
         assert!(l.tooltip.contains("chrome has the mic open (Shure MV7)"));
+    }
+
+    #[test]
+    fn stopping_meeting_hides_actions() {
+        let mut s = snap();
+        s.meeting = Some(Meeting {
+            started: 9990.0,
+            stopping: true,
+            ..Default::default()
+        });
+        let l = line(&with_lamp(s), &Config::default(), &[]);
+        assert!(l.actions.is_empty());
+        assert!(l.tooltip.contains("Stopping a meeting"));
     }
 
     #[test]
@@ -224,39 +351,57 @@ mod tests {
         });
         let mut cfg = Config::default();
         cfg.bar.icon_mic = "M".into();
-        let l = line(&with_lamp(s.clone()), &cfg);
+        let l = line(&with_lamp(s.clone()), &cfg, &[]);
         assert_eq!((l.text.as_str(), l.alt.as_str()), ("M zoom", "mic"));
         cfg.bar.show_app = false;
-        assert_eq!(line(&with_lamp(s), &cfg).text, "M");
+        assert_eq!(line(&with_lamp(s), &cfg, &[]).text, "M");
     }
 
     #[test]
-    fn transcribing_and_saving() {
+    fn transcribing_briefing_and_saving() {
         let mut s = snap();
+        let mut cfg = Config::default();
+        cfg.bar.icon_busy = "B".into();
+
+        s.brief_jobs.push(Job {
+            dir: "/m/2026-12-25_09-00-00".into(),
+            state: JobState::Queued,
+            kind: JobKind::Brief,
+            ..Default::default()
+        });
+        let l = line(&with_lamp(s.clone()), &cfg, &[]);
+        assert_eq!(l.text, "B brief queued");
+        assert!(l.tooltip.contains("1 meeting queued for a brief"));
+
+        s.brief_jobs[0].state = JobState::Running;
+        let l = line(&with_lamp(s.clone()), &cfg, &[]);
+        assert_eq!(l.text, "B briefing");
+        assert!(l.tooltip.contains("Briefing 2026-12-25_09-00-00"));
+
         s.jobs.push(Job {
-            state: logbook_core::model::JobState::Running,
+            state: JobState::Running,
             done: 1,
             total: 3,
             ..Default::default()
         });
-        let mut cfg = Config::default();
-        cfg.bar.icon_busy = "B".into();
-        assert_eq!(line(&with_lamp(s.clone()), &cfg).text, "B 2/3");
+        assert_eq!(line(&with_lamp(s.clone()), &cfg, &[]).text, "B 2/3");
         s.jobs[0].behind = Some("det33 build".into());
-        let l = line(&with_lamp(s.clone()), &cfg);
+        let l = line(&with_lamp(s.clone()), &cfg, &[]);
         assert_eq!(l.text, "B queued");
         assert!(l.tooltip.contains("waiting for det33 build"));
         s.saving.push(Screen::default());
-        assert_eq!(line(&with_lamp(s.clone()), &cfg).text, "B saving");
+        assert_eq!(line(&with_lamp(s.clone()), &cfg, &[]).text, "B saving");
         // The next capture, while the last one is saved.
         s.screen = Some(Screen {
             started: s.now - 5.0,
             ..Default::default()
         });
         cfg.bar.icon_rec = "R".into();
-        let l = line(&with_lamp(s), &cfg);
+        let l = line(&with_lamp(s), &cfg, &[]);
         assert_eq!(l.text, "R 00:00:05");
         assert_eq!(l.class, ["recording", "screen"]);
+        assert_eq!(l.elapsed, Some(5));
+        assert!(l.actions.is_empty());
         assert!(l.tooltip.contains("Saving"));
     }
 
@@ -279,12 +424,12 @@ mod tests {
         }
         let mut cfg = Config::default();
         cfg.bar.icon_mic = "M".into();
-        let l = line(&with_lamp(s.clone()), &cfg);
+        let l = line(&with_lamp(s.clone()), &cfg, &[]);
         assert_eq!(l.text, "M alsa_input.usb-Focusrit\u{2026}");
         assert!(l.tooltip.contains(name));
         // Cut before it is escaped: no half entity.
         s.mic.drain(..2);
-        let l = line(&with_lamp(s), &cfg);
+        let l = line(&with_lamp(s), &cfg, &[]);
         assert_eq!(l.text, format!("M {}\u{2026}", "&lt;".repeat(23)));
     }
 
@@ -295,7 +440,7 @@ mod tests {
             name: "a<b>".into(),
             ..Default::default()
         });
-        let l = line(&with_lamp(s), &Config::default());
+        let l = line(&with_lamp(s), &Config::default(), &[]);
         assert!(l.text.ends_with("a&lt;b&gt;"));
     }
 }

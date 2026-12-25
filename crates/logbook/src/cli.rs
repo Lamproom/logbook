@@ -2,16 +2,17 @@
 
 use anyhow::{anyhow, Result};
 use logbook_core::config::Config;
-use logbook_core::model::{Dictation, JobState, Kind, Snapshot, Transcript};
+use logbook_core::library::MarkKind;
+use logbook_core::model::{BriefState, Dictation, JobState, Kind, Snapshot, Transcript};
 use logbook_core::protocol::{Request, SubKind, What};
 use logbook_core::{library, now, paths, time, yard};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const HELP: &str = "\
-logbook: an On Air lamp for waybar, with meetings, screen captures,
-dictation and transcripts behind it
+logbook: an On Air lamp for waybar and Gantry, with meetings, screen captures,
+dictation, agent-ready transcripts, and post-transcribe briefs behind it
 
 Usage:
   logbook toggle [--center]           open or close the drawer from the clicked icon
@@ -20,19 +21,29 @@ Usage:
                                       Lineside, else slurp, for a region)
   logbook start meeting|screen        start a recording
   logbook stop [meeting|screen]       stop one recording, or everything
-  logbook mark                        mark this moment in the meeting; the
-                                      transcript gets a heading here
+  logbook mark [--kind K] [--at S] [NOTE...]
+                                      mark this moment with an optional tag and aside
+  logbook mark --prompt [--center]    open the anchored quick-note popover
   logbook dictate                     start or stop voxtype dictation
   logbook queue <dir>                 queue a meeting folder for a transcript
-  logbook transcribe <dir>            transcribe a meeting folder now (what the
-                                      queue runs)
+  logbook transcribe <dir>            transcribe a meeting folder now
+  logbook brief [dir|latest]          generate brief.md + brief.json (preserves raw)
+  logbook queue-brief <dir>           queue a meeting folder for a brief
+  logbook show [dir|latest] [--json|--raw|--brief|--marks|--for-agent]
+                                      inspect a meeting's artifacts
+  logbook copy [dir|latest] [--brief|--for-agent|--path]
+                                      copy transcript, brief, agent packet, or path
+  logbook followups [dir|latest] [--apply]
+                                      list (or add to Waybill) candidate follow-ups
+  logbook sync-append [dir|latest] [--target PATH] [--dry-run]
+                                      idempotently append brief bullets to a sync note
+  logbook meta [dir|latest] --title T set or override a meeting's title
   logbook list [--json]               recent recordings
-  logbook copy [dir]                  copy a transcript (default: the newest)
-  logbook bar                         the waybar module (prints JSON lines)
+  logbook bar                         the waybar/Gantry module (prints JSON lines)
   logbook status [--json]             what is recording and who has the mic
   logbook doctor                      check the setup
-  logbook setup [--systemd]           add the transcribe task to Switchyard, and
-                                      with --systemd a user service
+  logbook setup [--systemd]           add transcribe + brief tasks to Switchyard,
+                                      and with --systemd a user service
   logbook daemon                      run the daemon in the foreground
   logbook --version
 
@@ -54,49 +65,112 @@ fn flag(args: &[String], name: &str) -> bool {
     args.iter().any(|a| a == name)
 }
 
-/// The flags a command takes.
+/// The boolean flags a command takes.
 fn flags(command: &str) -> &'static [&'static str] {
     match command {
-        "toggle" | "show" => &["--center"],
+        "toggle" | "show" => &[
+            "--center",
+            "--json",
+            "--raw",
+            "--brief",
+            "--marks",
+            "--for-agent",
+        ],
+        "mark" => &["--prompt", "--center"],
+        "copy" => &["--brief", "--for-agent", "--path"],
+        "followups" => &["--apply"],
+        "sync-append" => &["--dry-run"],
         "list" | "ls" | "status" => &["--json"],
         "setup" => &["--systemd"],
         _ => &[],
     }
 }
 
-/// The arguments that are not flags, once every flag is one the command
-/// takes.
-fn words<'a>(command: &str, args: &'a [String]) -> Result<Vec<&'a str>> {
-    let known = flags(command);
-    let mut out = vec![];
-    for a in args {
+/// Flags that consume the next argument (or accept `--flag=value`).
+fn value_flags(command: &str) -> &'static [&'static str] {
+    match command {
+        "mark" => &["--kind", "--at"],
+        "sync-append" => &["--target"],
+        "meta" => &["--title"],
+        _ => &[],
+    }
+}
+
+type ParsedOpts<'a> = (Vec<&'a str>, Vec<(&'static str, String)>);
+
+/// Parses value-taking flags cleanly alongside boolean flags and positional words.
+fn parse_opts<'a>(
+    command: &str,
+    args: &'a [String],
+    allow_arbitrary_words: bool,
+) -> Result<ParsedOpts<'a>> {
+    let bools = flags(command);
+    let vals = value_flags(command);
+    let mut pos = vec![];
+    let mut kv = vec![];
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "--" {
+            for rest in &args[i + 1..] {
+                pos.push(rest.as_str());
+            }
+            break;
+        }
+        if let Some(vf) = vals.iter().copied().find(|v| *v == a) {
+            let Some(next) = args.get(i + 1) else {
+                return Err(anyhow!("`{vf}` needs a value"));
+            };
+            kv.push((vf, next.clone()));
+            i += 2;
+            continue;
+        }
+        if let Some((k, v)) = a.split_once('=') {
+            if let Some(vf) = vals.iter().copied().find(|name| *name == k) {
+                kv.push((vf, v.to_string()));
+                i += 1;
+                continue;
+            }
+        }
         if a.starts_with('-') {
-            if !known.contains(&a.as_str()) {
+            if bools.contains(&a) {
+                i += 1;
+                continue;
+            }
+            if !allow_arbitrary_words {
                 return Err(anyhow!("`logbook {command}` does not take `{a}`"));
             }
-        } else {
-            out.push(a.as_str());
         }
+        pos.push(a);
+        i += 1;
     }
-    Ok(out)
+    Ok((pos, kv))
+}
+
+fn opt_value(kv: &[(&str, String)], key: &str) -> Option<String> {
+    kv.iter()
+        .rev()
+        .find(|(k, _)| *k == key)
+        .map(|(_, v)| v.clone())
+}
+
+#[cfg(test)]
+fn words<'a>(command: &str, args: &'a [String]) -> Result<Vec<&'a str>> {
+    Ok(parse_opts(command, args, false)?.0)
 }
 
 pub fn run(args: &[String]) -> Result<i32> {
     let rest = args.get(1..).unwrap_or(&[]);
-    let words = match args.first().map(String::as_str) {
-        // What is not a command says so below.
-        Some(c) if !c.starts_with('-') => words(c, rest)?,
-        _ => vec![],
-    };
-    let what = || -> Result<Option<What>> {
-        match words.first() {
+    let first = args.first().map(String::as_str);
+    let what = |wlist: &[&str]| -> Result<Option<What>> {
+        match wlist.first() {
             None => Ok(None),
             Some(w) => What::parse(w)
                 .map(Some)
                 .ok_or_else(|| anyhow!("`{w}` is not meeting or screen")),
         }
     };
-    match args.first().map(String::as_str) {
+    match first {
         None | Some("help" | "-h" | "--help") => {
             print!("{HELP}");
             Ok(0)
@@ -107,31 +181,79 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         Some("daemon") => crate::daemon::run(),
         Some("bar") => bar(),
-        Some("toggle") => match what()? {
-            Some(w) => toggle_recording(w),
-            None => open(true, rest),
-        },
-        Some("show") => open(false, rest),
+        Some("toggle") => {
+            let (wlist, _) = parse_opts("toggle", rest, false)?;
+            match what(&wlist)? {
+                Some(w) => toggle_recording(w),
+                None => open(true, rest),
+            }
+        }
+        Some("show") => {
+            let (wlist, _) = parse_opts("show", rest, false)?;
+            let inspect = flag(rest, "--json")
+                || flag(rest, "--raw")
+                || flag(rest, "--brief")
+                || flag(rest, "--marks")
+                || flag(rest, "--for-agent")
+                || !wlist.is_empty();
+            if inspect {
+                show_meeting(wlist.first().copied(), rest)
+            } else {
+                open(false, rest)
+            }
+        }
         Some("hide") => {
             if logbook_core::transport::daemon_alive() {
                 send(&Request::Hide)?;
             }
             Ok(0)
         }
-        Some("start") => match what()? {
-            Some(w) => start(w),
-            None => Err(anyhow!("usage: logbook start meeting|screen")),
-        },
+        Some("start") => {
+            let (wlist, _) = parse_opts("start", rest, false)?;
+            match what(&wlist)? {
+                Some(w) => start(w),
+                None => Err(anyhow!("usage: logbook start meeting|screen")),
+            }
+        }
         Some("stop") => {
+            let (wlist, _) = parse_opts("stop", rest, false)?;
             if !logbook_core::transport::daemon_alive() {
                 println!("nothing is recording");
                 return Ok(0);
             }
-            say(Request::Stop { what: what()? })
+            say(Request::Stop {
+                what: what(&wlist)?,
+            })
         }
         Some("mark") => {
+            let (wlist, kv) = parse_opts("mark", rest, true)?;
             ensure_daemon()?;
-            say(Request::Mark)
+            if flag(rest, "--prompt") {
+                if !LINUX {
+                    return Err(anyhow!(
+                        "the quick-note popover is not on this platform yet"
+                    ));
+                }
+                let (cfg, _) = Config::load();
+                let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(rest, "--center"));
+                return say(Request::PromptMark { anchor });
+            }
+            let kind = match opt_value(&kv, "--kind") {
+                Some(s) => Some(MarkKind::parse(&s).ok_or_else(|| {
+                    anyhow!("unknown mark kind `{s}` (mark, decision, action, question, quote)")
+                })?),
+                None => None,
+            };
+            let at = match opt_value(&kv, "--at") {
+                Some(s) => Some(
+                    s.parse::<f64>()
+                        .map_err(|_| anyhow!("`--at` expects seconds, got `{s}`"))?,
+                ),
+                None => None,
+            };
+            let joined = wlist.join(" ");
+            let note = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
+            say(Request::Mark { note, kind, at })
         }
         Some("dictate") => {
             if !LINUX {
@@ -146,7 +268,8 @@ pub fn run(args: &[String]) -> Result<i32> {
             Ok(s.code().unwrap_or(1))
         }
         Some("queue") => {
-            let dir = words
+            let (wlist, _) = parse_opts("queue", rest, false)?;
+            let dir = wlist
                 .first()
                 .ok_or_else(|| anyhow!("usage: logbook queue <dir>"))?;
             let dir = paths::expand(dir);
@@ -157,16 +280,81 @@ pub fn run(args: &[String]) -> Result<i32> {
             })
         }
         Some("transcribe") => {
-            let dir = words
+            let (wlist, _) = parse_opts("transcribe", rest, false)?;
+            let dir = wlist
                 .first()
                 .ok_or_else(|| anyhow!("usage: logbook transcribe <dir>"))?;
             crate::transcribe::run(dir)
         }
-        Some("list" | "ls") => list(flag(rest, "--json")),
-        Some("copy") => copy(words.first().copied()),
-        Some("status") => status(flag(rest, "--json")),
-        Some("doctor") => doctor(),
-        Some("setup") => setup(flag(rest, "--systemd")),
+        Some("brief") => {
+            let (wlist, _) = parse_opts("brief", rest, false)?;
+            let dir = resolve_meeting(wlist.first().copied(), false)?;
+            crate::brief::run(&dir.display().to_string())
+        }
+        Some("queue-brief") => {
+            let (wlist, _) = parse_opts("queue-brief", rest, false)?;
+            let dir = wlist
+                .first()
+                .ok_or_else(|| anyhow!("usage: logbook queue-brief <dir>"))?;
+            let dir = paths::expand(dir);
+            let dir = dir.canonicalize().unwrap_or(dir);
+            ensure_daemon()?;
+            say(Request::QueueBrief {
+                dir: dir.display().to_string(),
+            })
+        }
+        Some("followups") => {
+            let (wlist, _) = parse_opts("followups", rest, false)?;
+            let dir = resolve_meeting(wlist.first().copied(), true)?;
+            crate::brief::followups(&dir, flag(rest, "--apply"))
+        }
+        Some("sync-append") => {
+            let (wlist, kv) = parse_opts("sync-append", rest, false)?;
+            let dir = resolve_meeting(wlist.first().copied(), true)?;
+            let target = opt_value(&kv, "--target");
+            let msg = crate::brief::sync_append(&dir, target.as_deref(), flag(rest, "--dry-run"))?;
+            print!("{msg}");
+            if !msg.ends_with('\n') {
+                println!();
+            }
+            Ok(0)
+        }
+        Some("meta") => {
+            let (wlist, kv) = parse_opts("meta", rest, false)?;
+            let title = opt_value(&kv, "--title")
+                .ok_or_else(|| anyhow!("usage: logbook meta [dir|latest] --title <TITLE>"))?;
+            let dir = match wlist.first().copied() {
+                None => None,
+                Some("latest") => Some(
+                    resolve_meeting(Some("latest"), false)?
+                        .display()
+                        .to_string(),
+                ),
+                Some(d) => Some(d.to_string()),
+            };
+            ensure_daemon()?;
+            say(Request::SetTitle { dir, title })
+        }
+        Some("list" | "ls") => {
+            let _ = parse_opts("list", rest, false)?;
+            list(flag(rest, "--json"))
+        }
+        Some("copy") => {
+            let (wlist, _) = parse_opts("copy", rest, false)?;
+            copy(wlist.first().copied(), rest)
+        }
+        Some("status") => {
+            let _ = parse_opts("status", rest, false)?;
+            status(flag(rest, "--json"))
+        }
+        Some("doctor") => {
+            let _ = parse_opts("doctor", rest, false)?;
+            doctor()
+        }
+        Some("setup") => {
+            let _ = parse_opts("setup", rest, false)?;
+            setup(flag(rest, "--systemd"))
+        }
         Some(other) => Err(anyhow!("unknown command `{other}` (try `logbook --help`)")),
     }
 }
@@ -182,8 +370,105 @@ fn send(req: &Request) -> Result<Option<String>> {
 /// Sends a request and prints what the daemon said.
 fn say(req: Request) -> Result<i32> {
     if let Some(m) = send(&req)? {
-        println!("{m}");
+        if !m.is_empty() {
+            println!("{m}");
+        }
     }
+    Ok(0)
+}
+
+/// Resolves `dir`, `"latest"`, or `None` to a meeting folder.
+fn resolve_meeting(dir: Option<&str>, prefer_brief: bool) -> Result<PathBuf> {
+    match dir {
+        Some(d) if d != "latest" => {
+            let p = paths::expand(d);
+            Ok(p.canonicalize().unwrap_or(p))
+        }
+        _ => {
+            let recs = recordings();
+            let chosen = if prefer_brief {
+                recs.iter()
+                    .find(|r| r.kind == Kind::Meeting && r.brief_path.is_some())
+                    .or_else(|| {
+                        recs.iter()
+                            .find(|r| r.kind == Kind::Meeting && r.transcript_path.is_some())
+                    })
+            } else {
+                recs.iter()
+                    .find(|r| r.kind == Kind::Meeting && r.transcript_path.is_some())
+                    .or_else(|| recs.iter().find(|r| r.kind == Kind::Meeting))
+            };
+            let Some(r) = chosen else {
+                return Err(anyhow!("no meeting recordings found"));
+            };
+            Ok(PathBuf::from(&r.path))
+        }
+    }
+}
+
+fn show_meeting(dir: Option<&str>, args: &[String]) -> Result<i32> {
+    let path = resolve_meeting(dir, flag(args, "--brief"))?;
+    if flag(args, "--json") {
+        let meta = library::read_meta(&path);
+        let marks = library::read_marks(&path);
+        let brief = library::read_brief_json(&path);
+        let tx_path = library::transcript(&path);
+        let brief_path = library::brief_path(&path);
+        let payload = serde_json::json!({
+            "dir": path.display().to_string(),
+            "meta": meta,
+            "marks": marks,
+            "transcript_path": tx_path.map(|p| p.display().to_string()),
+            "brief_path": brief_path.map(|p| p.display().to_string()),
+            "brief": brief,
+        });
+        println!("{}", serde_json::to_string_pretty(&payload)?);
+        return Ok(0);
+    }
+    if flag(args, "--marks") {
+        let marks = library::read_marks(&path);
+        if marks.is_empty() {
+            println!("No marks.");
+            return Ok(0);
+        }
+        for (i, m) in marks.iter().enumerate() {
+            let note = m.note.as_deref().unwrap_or("(bare bookmark)");
+            println!(
+                "M{}  {}  {:<9} {}",
+                i + 1,
+                time::clock(m.at),
+                m.kind.as_str(),
+                note
+            );
+        }
+        return Ok(0);
+    }
+    if flag(args, "--for-agent") {
+        print!(
+            "{}",
+            crate::brief::agent_packet(&path, flag(args, "--raw"))?
+        );
+        return Ok(0);
+    }
+    if flag(args, "--brief") {
+        let bp = library::brief_path(&path)
+            .ok_or_else(|| anyhow!("{} has no brief.md yet", paths::tilde(&path)))?;
+        print!("{}", std::fs::read_to_string(bp)?);
+        return Ok(0);
+    }
+    if flag(args, "--raw") {
+        let tp = library::transcript(&path)
+            .ok_or_else(|| anyhow!("{} has no transcript.md yet", paths::tilde(&path)))?;
+        print!("{}", std::fs::read_to_string(tp)?);
+        return Ok(0);
+    }
+    if let Some(bp) = library::brief_path(&path) {
+        print!("{}", std::fs::read_to_string(bp)?);
+        return Ok(0);
+    }
+    let tp = library::transcript(&path)
+        .ok_or_else(|| anyhow!("{} has no transcript or brief yet", paths::tilde(&path)))?;
+    print!("{}", std::fs::read_to_string(tp)?);
     Ok(0)
 }
 
@@ -440,6 +725,16 @@ fn transcript_word(t: Transcript) -> &'static str {
     }
 }
 
+fn brief_word(b: BriefState) -> &'static str {
+    match b {
+        BriefState::None => "",
+        BriefState::Queued => "brief queued",
+        BriefState::Running => "briefing",
+        BriefState::Failed => "brief failed",
+        BriefState::Ready => "brief ready",
+    }
+}
+
 fn list(json: bool) -> Result<i32> {
     let list = recordings();
     if json {
@@ -468,8 +763,15 @@ fn list(json: bool) -> Result<i32> {
         if !w.is_empty() {
             extra.push(w.into());
         }
+        let bw = brief_word(r.brief);
+        if !bw.is_empty() {
+            extra.push(bw.into());
+        }
+        if let Some(title) = &r.title {
+            extra.insert(0, title.clone());
+        }
         println!(
-            "{kind}  {:<18} {:<36} {}",
+            "{kind}  {:<18} {:<44} {}",
             time::when(r.started, t),
             extra.join(" \u{b7} "),
             paths::tilde(Path::new(&r.path))
@@ -478,14 +780,36 @@ fn list(json: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn copy(dir: Option<&str>) -> Result<i32> {
-    let path = match dir {
-        Some(d) => library::transcript(&paths::expand(d))
-            .ok_or_else(|| anyhow!("{d} has no transcript"))?,
-        None => recordings()
-            .into_iter()
-            .find_map(|r| r.transcript_path.map(std::path::PathBuf::from))
-            .ok_or_else(|| anyhow!("no meeting has a transcript yet"))?,
+fn copy(dir: Option<&str>, args: &[String]) -> Result<i32> {
+    let want_brief = flag(args, "--brief");
+    let want_agent = flag(args, "--for-agent");
+    let want_path = flag(args, "--path");
+    let meeting_dir = resolve_meeting(dir, want_brief)?;
+    if want_path {
+        let target = if want_brief {
+            library::brief_path(&meeting_dir)
+                .ok_or_else(|| anyhow!("{} has no brief.md yet", paths::tilde(&meeting_dir)))?
+        } else {
+            library::transcript(&meeting_dir)
+                .ok_or_else(|| anyhow!("{} has no transcript yet", paths::tilde(&meeting_dir)))?
+        };
+        let text = target.display().to_string();
+        to_clipboard(text.as_bytes())?;
+        println!("copied path {text}");
+        return Ok(0);
+    }
+    if want_agent {
+        let packet = crate::brief::agent_packet(&meeting_dir, false)?;
+        to_clipboard(packet.as_bytes())?;
+        println!("copied agent packet for {}", paths::tilde(&meeting_dir));
+        return Ok(0);
+    }
+    let path = if want_brief {
+        library::brief_path(&meeting_dir)
+            .ok_or_else(|| anyhow!("{} has no brief.md yet", paths::tilde(&meeting_dir)))?
+    } else {
+        library::transcript(&meeting_dir)
+            .ok_or_else(|| anyhow!("{} has no transcript yet", paths::tilde(&meeting_dir)))?
     };
     let text = std::fs::read(&path)?;
     to_clipboard(&text)?;
@@ -576,16 +900,22 @@ fn status(json: bool) -> Result<i32> {
     let row = |k: &str, v: &str| println!("{k:<12}{v}");
     row("lamp", s.lamp.as_str());
     match &s.meeting {
-        Some(m) => row(
-            "meeting",
-            &format!(
-                "{} \u{b7} chunk {} \u{b7} {} mark(s) \u{b7} {}",
-                time::clock(s.now - m.started),
-                m.chunk,
-                m.marks.len(),
-                paths::tilde(Path::new(&m.dir))
-            ),
-        ),
+        Some(m) => {
+            let label = match &m.title {
+                Some(t) => format!("{t} \u{b7} "),
+                None => String::new(),
+            };
+            row(
+                "meeting",
+                &format!(
+                    "{label}{} \u{b7} chunk {} \u{b7} {} mark(s) \u{b7} {}",
+                    time::clock(s.now - m.started),
+                    m.chunk,
+                    m.marks.len(),
+                    paths::tilde(Path::new(&m.dir))
+                ),
+            )
+        }
         None => row("meeting", "not recording"),
     }
     match &s.screen {
@@ -673,6 +1003,24 @@ fn status(json: bool) -> Result<i32> {
             JobState::Failed => format!("failed: {}", j.error.as_deref().unwrap_or("?")),
         };
         row("transcript", &format!("{name} {what}"));
+    }
+    for j in &s.brief_jobs {
+        let name = Path::new(&j.dir)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let what = match j.state {
+            JobState::Queued => "queued".to_string(),
+            JobState::Running => {
+                let mut w = format!("running via {}", j.runner.as_deref().unwrap_or("?"));
+                if let Some(b) = &j.behind {
+                    w.push_str(&format!(" \u{b7} waiting for {b}"));
+                }
+                w
+            }
+            JobState::Failed => format!("failed: {}", j.error.as_deref().unwrap_or("?")),
+        };
+        row("brief", &format!("{name} {what}"));
     }
     if s.dnd_held {
         row("dnd", "on while recording (Logbook turns it off after)");
@@ -789,6 +1137,42 @@ fn doctor() -> Result<i32> {
             check(Some(false), "transcriber", "transcribe.command is empty");
         }
     }
+    match cfg.brief.command.first() {
+        Some(b) if paths::which(b).is_some() => {
+            check(
+                Some(true),
+                "brief runner",
+                &format!(
+                    "{} ({})",
+                    cfg.brief.command.join(" "),
+                    if cfg.brief.enabled {
+                        "auto"
+                    } else {
+                        "on demand"
+                    }
+                ),
+            );
+        }
+        Some(b) if cfg.brief.enabled => {
+            check(Some(false), "brief runner", &format!("{b} not found"));
+        }
+        Some(b) => {
+            check(None, "brief runner", &format!("{b} not found (optional)"));
+        }
+        None => check(None, "brief runner", "brief.command is empty"),
+    }
+    if cfg.timetable.enabled {
+        let tt_alive = paths::timetable_socket().exists();
+        check(
+            None,
+            "timetable",
+            if tt_alive {
+                "socket found; meeting metadata attaches on start"
+            } else {
+                "not running; meetings record without calendar metadata"
+            },
+        );
+    }
     match logbook_core::paths::voxtype_dir() {
         _ if !LINUX => {}
         Some(d) => {
@@ -818,6 +1202,16 @@ fn doctor() -> Result<i32> {
                         "running, but has no task {} (run `logbook setup`)",
                         cfg.transcribe.task
                     )
+                },
+            );
+            let has_brief = s.task(&cfg.brief.task).is_some();
+            check(
+                None,
+                "switchyard brief",
+                &if has_brief {
+                    format!("briefs queue as task {}", cfg.brief.task)
+                } else {
+                    format!("no task {} (run `logbook setup` to add it)", cfg.brief.task)
                 },
             );
         }
@@ -978,7 +1372,10 @@ fn setup(systemd: bool) -> Result<i32> {
     if dir.parent().is_some_and(|p| p.is_dir()) {
         std::fs::create_dir_all(&dir)?;
         let file = dir.join("logbook.toml");
-        std::fs::write(&file, yard::manifest(&cfg.transcribe.task, &exe_s))?;
+        std::fs::write(
+            &file,
+            yard::manifest(&cfg.transcribe.task, &cfg.brief.task, &exe_s),
+        )?;
         println!("wrote {}", paths::tilde(&file));
         if yard::reload() {
             println!("Switchyard reloaded its tasks");
@@ -1078,5 +1475,11 @@ WantedBy=graphical-session.target
         );
         assert!(words("list", &args(&["--jsn"])).is_err());
         assert!(words("stop", &args(&["--json"])).is_err());
+
+        let mark_args = args(&["--kind", "decision", "--at=42.5", "keep", "fallback"]);
+        let (pos, kv) = parse_opts("mark", &mark_args, true).unwrap();
+        assert_eq!(pos, ["keep", "fallback"]);
+        assert_eq!(opt_value(&kv, "--kind").as_deref(), Some("decision"));
+        assert_eq!(opt_value(&kv, "--at").as_deref(), Some("42.5"));
     }
 }

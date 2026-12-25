@@ -11,6 +11,7 @@ macro_rules! log {
 }
 
 mod bar;
+mod brief;
 mod capture;
 #[cfg(target_os = "linux")]
 mod cfgwatch;

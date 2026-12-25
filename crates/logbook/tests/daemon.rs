@@ -159,6 +159,7 @@ impl Rig {
             .env("LOGBOOK_CONFIG_DIR", r.join("cfg"))
             .env("LOGBOOK_VOXTYPE_DIR", r.join("vox"))
             .env("SWITCHYARD_RUNTIME_DIR", r.join("yard"))
+            .env("TIMETABLE_RUNTIME_DIR", r.join("tt"))
             .env("PIPEWIRE_REMOTE", "/nonexistent/pipewire")
             .stdin(Stdio::null());
         c
@@ -343,7 +344,7 @@ fn a_meeting_records_marks_rotates_stops_and_transcribes() {
     assert_eq!(r.recorders(), 0);
     let md = r.transcribed(&dir);
     assert!(md.contains("2 chunks"), "{md}");
-    assert!(md.contains("## Mark 1"), "{md}");
+    assert!(md.contains("HUMAN MARK · M1"), "{md}");
     assert!(md.contains("heard"), "{md}");
     assert!(!dir.join(".cut.wav").exists());
     assert!(r.queued().is_empty());
@@ -584,7 +585,7 @@ fn a_mark_is_where_the_audio_is() {
     let audio = bytes(&dir) as f64 / 32_000.0;
     assert!(at < audio - 1.0, "mark at {at} of {audio} s");
     let md = r.transcribed(&dir);
-    let after = md.split("## Mark 1").nth(1).unwrap();
+    let after = md.split("HUMAN MARK · M1").nth(1).unwrap();
     assert!(after.contains("heard"), "{md}");
 }
 
@@ -938,4 +939,170 @@ fn the_cli_says_what_it_does_not_take() {
     // PipeWire does not answer here, which doctor calls a failure.
     let o = r.command(&["doctor"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
+}
+
+#[test]
+fn timetable_meta_rich_marks_v2_transcript_and_cli_handoffs() {
+    let mut r = Rig::new("dnd = false");
+    std::fs::create_dir_all(r.root.join("tt")).unwrap();
+    let tt_sock = r.root.join("tt/timetable.sock");
+    let listener = UnixListener::bind(&tt_sock).unwrap();
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut writer = stream;
+            let mut line = String::new();
+            if reader.read_line(&mut line).is_ok() {
+                let reply = json!({
+                    "ok": true,
+                    "snapshot": {
+                        "events": [{
+                            "uid": "cutover-1@example.com",
+                            "title": "Athena Cutover Sync",
+                            "start": now_s - 120,
+                            "end": now_s + 1800,
+                            "all_day": false,
+                            "location": "",
+                            "link": "https://zoom.us/j/12345",
+                            "kind": "zoom",
+                            "own": false,
+                            "away": false,
+                            "organizer": { "name": "Nate", "email": "nate@example.com" },
+                            "attendees": [
+                                { "name": "Nate", "email": "nate@example.com" },
+                                { "name": "Alice", "email": "alice@example.com" }
+                            ]
+                        }]
+                    }
+                });
+                let _ = writeln!(writer, "{reply}");
+            }
+        }
+    });
+
+    r.up();
+    assert_eq!(r.ask(json!({"cmd":"start","what":"meeting"}))["ok"], true);
+    r.until("timetable title attached", |r| {
+        r.snap()["meeting"]["title"] == "Athena Cutover Sync"
+    });
+    nap(700);
+    let m1 = r.ask(json!({"cmd":"mark","kind":"decision","note":"Keep fallback enabled"}));
+    assert_eq!(m1["ok"], true, "{m1}");
+    let m2 = r.ask(json!({"cmd":"mark","at":0.1,"note":"Pinned note"}));
+    assert_eq!(m2["ok"], true, "{m2}");
+    let dir = PathBuf::from(r.snap()["meeting"]["dir"].as_str().unwrap());
+    assert_eq!(r.ask(json!({"cmd":"stop","what":"meeting"}))["ok"], true);
+    r.transcribed(&dir);
+
+    let meta_s = std::fs::read_to_string(dir.join("meta.json")).unwrap();
+    assert!(meta_s.contains("Athena Cutover Sync"), "{meta_s}");
+    assert!(meta_s.contains("Alice"), "{meta_s}");
+    assert!(dir.join("segments.json").exists());
+
+    let tx = std::fs::read_to_string(dir.join("transcript.md")).unwrap();
+    assert!(tx.contains("schema: logbook.transcript.v2\n"), "{tx}");
+    assert!(tx.contains("title: \"Athena Cutover Sync\"\n"), "{tx}");
+    assert!(tx.contains("## Mark Index\n"), "{tx}");
+    assert!(tx.contains("Keep fallback enabled"), "{tx}");
+    assert!(tx.contains("HUMAN ASIDE"), "{tx}");
+    assert!(tx.contains("Pinned note"), "{tx}");
+
+    let show_json = r
+        .command(&["show", dir.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(show_json.status.success());
+    let parsed: Value = serde_json::from_slice(&show_json.stdout).unwrap();
+    assert_eq!(parsed["meta"]["title"], "Athena Cutover Sync");
+    assert_eq!(parsed["marks"].as_array().unwrap().len(), 2);
+
+    let agent_out = r
+        .command(&["show", dir.to_str().unwrap(), "--for-agent"])
+        .output()
+        .unwrap();
+    assert!(agent_out.status.success());
+    let agent_txt = String::from_utf8_lossy(&agent_out.stdout);
+    assert!(agent_txt.contains("# Athena Cutover Sync"), "{agent_txt}");
+    assert!(agent_txt.contains("Keep fallback enabled"), "{agent_txt}");
+}
+
+#[test]
+fn brief_pipeline_preserves_raw_transcript_and_sync_appends_idempotently() {
+    let mut r = Rig::new("dnd = false");
+    let fake_brief = r.root.join("bin/fake-brief");
+    script(
+        &fake_brief,
+        r#"#!/bin/sh
+cat >/dev/null
+cat <<'EOF'
+{"summary":["Fallback confirmed [M1]."],"decisions":["Keep fallback [M1]."],"open_questions":["Rollback owner?"],"follow_ups":[{"title":"Check staging toggle","owner":"Nate","due":"2026-12-30","project":"athena","cite":"M1"}],"sync_note_bullets":["Fallback stays on [M1]."]}
+EOF
+"#,
+    );
+    let sync_note = r.root.join("notes/cutover.md");
+    std::fs::create_dir_all(sync_note.parent().unwrap()).unwrap();
+    std::fs::write(&sync_note, "# Cutover Log\n").unwrap();
+    let root_s = r.root.display().to_string();
+    std::fs::write(
+        r.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\ndnd = false\n\
+             [screen]\ndir = \"{root_s}/videos\"\n\
+             [transcribe]\ncommand = [\"{root_s}/bin/transcriber\"]\nwrap = []\n\
+             [brief]\nenabled = true\nrunner = \"direct\"\ncommand = [\"{root_s}/bin/fake-brief\"]\n\
+             [[brief.sync_notes]]\nmatch = \"*Cutover*\"\npath = \"{}\"\nauto_append = false\n\
+             [mic]\nwatch = false\n",
+            sync_note.display()
+        ),
+    )
+    .unwrap();
+
+    let dir = old_meeting(&r, "2026-12-24_10-00-00");
+    std::fs::write(dir.join("meta.json"), r#"{"title":"Athena Cutover Sync"}"#).unwrap();
+    std::fs::write(
+        dir.join("marks.json"),
+        r#"[{"id":"m1","at":0.5,"kind":"decision","note":"Keep fallback"}]"#,
+    )
+    .unwrap();
+
+    r.up();
+    assert_eq!(r.ask(json!({"cmd":"queue","dir":dir}))["ok"], true);
+    r.transcribed(&dir);
+    let tx_before = std::fs::read(dir.join("transcript.md")).unwrap();
+
+    r.until("brief.md created", |_| dir.join("brief.md").exists());
+    r.until("brief queue drained", |r| {
+        r.snap()
+            .get("brief_jobs")
+            .and_then(|v| v.as_array())
+            .is_none_or(|a| a.is_empty())
+    });
+
+    let tx_after = std::fs::read(dir.join("transcript.md")).unwrap();
+    assert_eq!(tx_before, tx_after, "raw transcript.md must stay unchanged");
+    let brief_md = std::fs::read_to_string(dir.join("brief.md")).unwrap();
+    assert!(brief_md.contains("Fallback confirmed [M1]."), "{brief_md}");
+    assert!(brief_md.contains("1/1 marks cited"), "{brief_md}");
+
+    let a1 = r
+        .command(&["sync-append", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(a1.status.success());
+    let a2 = r
+        .command(&["sync-append", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(a2.status.success());
+    let synced = std::fs::read_to_string(&sync_note).unwrap();
+    assert_eq!(
+        synced
+            .matches("<!-- logbook:meeting id=2026-12-24_10-00-00 -->")
+            .count(),
+        1
+    );
 }

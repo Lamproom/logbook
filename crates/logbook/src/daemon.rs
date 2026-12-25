@@ -22,14 +22,15 @@ use crate::capture::Recorder;
 use crate::proc::{self, Owned, Sig};
 use crate::queue::{Ended, Queue, Saw};
 use anyhow::{anyhow, Result};
-use logbook_core::config::Config;
+use logbook_core::config::{Config, TimetableConfig};
+use logbook_core::library::{Mark, MarkKind};
 use logbook_core::model::{
-    self, Dictation, History, Job, JobState, Kind, Meeting, MicUser, Recording, Screen,
-    ScreenPhase, Snapshot, Transcript,
+    self, BriefState, Dictation, History, Job, JobKind, JobState, Kind, Meeting, MicUser,
+    Recording, Screen, ScreenPhase, Snapshot, Transcript,
 };
 use logbook_core::protocol::{Event, Reply, Request, SubKind, What};
 use logbook_core::transport::{Listener, Stream};
-use logbook_core::{library, now, paths, time, yard};
+use logbook_core::{library, now, paths, time, timetable, yard, Anchor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -148,6 +149,7 @@ struct Live {
     screen: Option<String>,
     screen_pgid: Option<i32>,
     transcribe_pgid: Option<i32>,
+    brief_pgid: Option<i32>,
     /// Chunk recorders being stopped, and loudness passes.
     other_pgids: Vec<i32>,
     /// Captures in their loudness pass.
@@ -178,6 +180,9 @@ struct State {
     queue: Queue,
     /// A transcript run without Switchyard, and which run it is.
     direct: Option<(u64, Owned)>,
+    brief_queue: Queue,
+    /// A brief run without Switchyard, and which run it is.
+    brief_direct: Option<(u64, Owned)>,
     recordings: Vec<Recording>,
     /// voxtype's dictation history, as it last answered.
     history: History,
@@ -207,8 +212,9 @@ pub struct Daemon {
     /// one, and scans of the recordings the same way.
     history_scan: Mutex<()>,
     library_scan: Mutex<()>,
-    /// Held while Switchyard is asked about a transcript.
+    /// Held while Switchyard is asked about a transcript or brief.
     looking: Mutex<()>,
+    looking_brief: Mutex<()>,
 }
 
 type Shared = Arc<Daemon>;
@@ -287,6 +293,20 @@ fn transcript_state(jobs: &[Job], r: &Recording) -> Transcript {
     }
 }
 
+fn brief_state(jobs: &[Job], r: &Recording) -> BriefState {
+    if r.kind != Kind::Meeting {
+        return BriefState::None;
+    }
+    match jobs.iter().find(|j| j.dir == r.path) {
+        Some(j) => match j.state {
+            JobState::Queued => BriefState::Queued,
+            JobState::Running => BriefState::Running,
+            JobState::Failed => BriefState::Failed,
+        },
+        None => r.brief,
+    }
+}
+
 /// Recomputes the snapshot and pushes what changed. A clock that only moved
 /// is not a change: the drawer keeps its own.
 fn refresh(st: &mut State) {
@@ -294,6 +314,7 @@ fn refresh(st: &mut State) {
     let mut recordings = st.recordings.clone();
     for r in &mut recordings {
         r.transcript = transcript_state(st.queue.jobs(), r);
+        r.brief = brief_state(st.brief_queue.jobs(), r);
     }
     let mut snap = Snapshot {
         version: env!("CARGO_PKG_VERSION").into(),
@@ -306,6 +327,7 @@ fn refresh(st: &mut State) {
         mic: st.mic.clone(),
         mic_known: st.mic_known,
         jobs: st.queue.jobs().to_vec(),
+        brief_jobs: st.brief_queue.jobs().to_vec(),
         recordings,
         history: st.history.clone(),
         dnd_held: st.dnd_held,
@@ -313,7 +335,12 @@ fn refresh(st: &mut State) {
         problem: st.problem.clone(),
     };
     snap.lamp = model::lamp(&snap);
-    let bar = serde_json::to_string(&crate::bar::line(&snap, &st.cfg)).unwrap_or_default();
+    let levels = st
+        .meeting
+        .as_ref()
+        .map(|m| logbook_core::media::tail_levels(Path::new(&m.info.chunk_path), 5, 0.25))
+        .unwrap_or_default();
+    let bar = serde_json::to_string(&crate::bar::line(&snap, &st.cfg, &levels)).unwrap_or_default();
     if bar != st.bar_line {
         st.bar_line = bar.clone();
         broadcast(&mut st.bars, &bar);
@@ -336,6 +363,7 @@ fn write_live(st: &State) {
         screen: st.screen.as_ref().map(|s| s.info.path.clone()),
         screen_pgid: st.screen.as_ref().map(|s| s.pid),
         transcribe_pgid: st.direct.as_ref().map(|(_, r)| r.pid()),
+        brief_pgid: st.brief_direct.as_ref().map(|(_, r)| r.pid()),
         other_pgids: other,
         saving: st.saving.iter().map(|s| s.info.path.clone()).collect(),
         dnd_held: st.dnd_held,
@@ -410,6 +438,11 @@ fn made(j: &Job) -> bool {
     library::written_since(&Path::new(&j.dir).join(library::TRANSCRIPT), j.queued_at)
 }
 
+/// Whether a job's brief was written after it was queued.
+fn brief_made(j: &Job) -> bool {
+    library::written_since(&Path::new(&j.dir).join(library::BRIEF), j.queued_at)
+}
+
 /// Lists the recordings on disk again, off the lock.
 fn rescan(d: &Shared) {
     let d = d.clone();
@@ -434,13 +467,27 @@ fn rescan(d: &Shared) {
         };
         let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
         let list = library::scan(&meetings, &screens, limit, &skip);
-        // Jobs whose transcript was made by a worker nobody heard from.
-        let waiting: Vec<Job> = d.lock().queue.jobs().to_vec();
+        // Jobs whose transcript or brief was made by a worker nobody heard from.
+        let (waiting, brief_waiting) = {
+            let st = d.lock();
+            (st.queue.jobs().to_vec(), st.brief_queue.jobs().to_vec())
+        };
         let made: Vec<String> = waiting.into_iter().filter(made).map(|j| j.dir).collect();
+        let b_made: Vec<String> = brief_waiting
+            .into_iter()
+            .filter(brief_made)
+            .map(|j| j.dir)
+            .collect();
         let mut st = d.lock();
         st.recordings = list;
         if st.queue.settle(|j| made.contains(&j.dir) && self::made(j)) {
             save_queue(&st);
+        }
+        if st
+            .brief_queue
+            .settle(|j| b_made.contains(&j.dir) && self::brief_made(j))
+        {
+            save_brief_queue(&st);
         }
         refresh(&mut st);
     });
@@ -595,6 +642,11 @@ fn start_meeting(d: &Shared) -> Result<String> {
         st.starting = false;
         let r = opened.map(|(dir, t, chunk, rec)| {
             let chunk = chunk.display().to_string();
+            let source_label = if source.is_empty() {
+                "default input".into()
+            } else {
+                source.clone()
+            };
             st.meeting = Some(MeetingRun {
                 info: Meeting {
                     dir: dir.display().to_string(),
@@ -602,11 +654,9 @@ fn start_meeting(d: &Shared) -> Result<String> {
                     chunk: 1,
                     chunk_path: chunk.clone(),
                     marks: vec![],
-                    source: if source.is_empty() {
-                        "default input".into()
-                    } else {
-                        source.clone()
-                    },
+                    title: None,
+                    calendar_summary: None,
+                    source: source_label.clone(),
                     stopping: false,
                 },
                 source,
@@ -620,6 +670,7 @@ fn start_meeting(d: &Shared) -> Result<String> {
                 growth: Growth::new(&chunk),
             });
             st.problem = None;
+            (dir, t, source_label)
         });
         // A shutdown that began meanwhile waits for this and stops it.
         st.inflight -= 1;
@@ -629,9 +680,61 @@ fn start_meeting(d: &Shared) -> Result<String> {
         d.cv.notify_all();
         r
     };
-    started?;
+    let (dir, t, source_label) = started?;
     sync_dnd(d);
+    let d_meta = d.clone();
+    let tt_cfg = cfg.timetable.clone();
+    std::thread::spawn(move || lookup_timetable_meta(d_meta, dir, t, tt_cfg, source_label));
     Ok("recording a meeting".into())
+}
+
+/// Persists base `meta.json` and, when enabled, matches an overlapping
+/// Timetable event over its local socket.
+fn lookup_timetable_meta(
+    d: Shared,
+    dir: PathBuf,
+    started: f64,
+    tt_cfg: TimetableConfig,
+    source_label: String,
+) {
+    let mut meta = library::read_meta(&dir).unwrap_or_default();
+    if meta.started_at.is_none() {
+        meta.started_at = Some(time::iso8601(started));
+    }
+    if meta.source.is_none() {
+        meta.source = Some(source_label);
+    }
+    let mut summary = None;
+    if tt_cfg.enabled {
+        if let Some(snap) = timetable::snapshot() {
+            if let Some(ev) =
+                timetable::match_event(&snap.events, started, tt_cfg.match_window_mins)
+            {
+                let cal = timetable::to_calendar_meta(&ev);
+                if meta.title.as_deref().is_none_or(|s| s.trim().is_empty())
+                    && !ev.title.trim().is_empty()
+                {
+                    meta.title = Some(ev.title.trim().to_string());
+                }
+                summary = Some(timetable::summary_line(&ev));
+                meta.calendar = Some(cal);
+            }
+        }
+    }
+    if let Err(e) = library::write_meta(&dir, &meta) {
+        log!("cannot write meta.json for {}: {e}", dir.display());
+        return;
+    }
+    let dir_s = dir.display().to_string();
+    let mut st = d.lock();
+    if let Some(m) = st.meeting.as_mut().filter(|m| m.info.dir == dir_s) {
+        if m.info.title.is_none() {
+            m.info.title = meta.title;
+        }
+        m.info.calendar_summary = summary;
+        write_live(&st);
+        refresh(&mut st);
+    }
 }
 
 /// Starts the next chunk, then stops the one before, so no audio falls in
@@ -753,7 +856,11 @@ fn end_meeting(d: &Shared) -> Option<Stopped> {
     if let Some(mut rec) = rec {
         rec.stop();
     }
-    let (chunks, length) = library::meeting(Path::new(&dir))
+    let p = Path::new(&dir);
+    let mut meta = library::read_meta(p).unwrap_or_default();
+    meta.ended_at = Some(time::iso8601(now()));
+    let _ = library::write_meta(p, &meta);
+    let (chunks, length) = library::meeting(p)
         .map(|r| (r.chunks, r.length))
         .unwrap_or((0, 0.0));
     let mut st = d.lock();
@@ -819,26 +926,204 @@ fn stop_meeting(d: &Shared, why: Option<String>) -> Option<String> {
     Some("meeting stopped".into())
 }
 
-/// Marks this moment, in seconds of the meeting's audio: that is what the
-/// transcript is cut by, and unlike the clock it does not move on while the
-/// machine sleeps or the mic is away.
-fn mark(d: &Shared) -> Result<String> {
+/// Marks this moment (or a frozen `at` offset), in seconds of the meeting's
+/// audio: that is what the transcript is cut by, and unlike the clock it does
+/// not move on while the machine sleeps or the mic is away.
+fn mark(
+    d: &Shared,
+    note: Option<String>,
+    kind: Option<MarkKind>,
+    at_override: Option<f64>,
+) -> Result<String> {
+    let note = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+    let kind = kind.unwrap_or_default();
+    let dir = match &d.lock().meeting {
+        Some(m) if !m.info.stopping => m.info.dir.clone(),
+        _ => return Err(anyhow!("no meeting is recording")),
+    };
+    let at = match at_override {
+        Some(t) if t.is_finite() && t >= 0.0 => t,
+        _ => library::audio_secs(Path::new(&dir)),
+    };
+    let mut st = d.lock();
+    let Some(m) = st
+        .meeting
+        .as_mut()
+        .filter(|m| m.info.dir == dir && !m.info.stopping)
+    else {
+        return Err(anyhow!("no meeting is recording"));
+    };
+    let mut marks = m.info.marks.clone();
+    let next_n = marks.len() + 1;
+    let id = format!("m{next_n}");
+    marks.push(Mark {
+        id: Some(id.clone()),
+        at,
+        created_at: Some(time::iso8601(now())),
+        kind,
+        note: note.clone(),
+    });
+    marks.sort_by(|a, b| a.at.total_cmp(&b.at));
+    library::write_marks(Path::new(&dir), &marks)?;
+    let n = marks
+        .iter()
+        .position(|x| x.id.as_deref() == Some(id.as_str()))
+        .map(|i| i + 1)
+        .unwrap_or(marks.len());
+    m.info.marks = marks;
+    refresh(&mut st);
+    let mut msg = format!("mark {n} at {}", time::clock(at));
+    if kind != MarkKind::Mark {
+        msg.push_str(&format!(" [{}]", kind.as_str()));
+    }
+    if let Some(txt) = note {
+        msg.push_str(&format!(": {txt}"));
+    }
+    Ok(msg)
+}
+
+/// Freezes the active meeting's audio offset and asks `logbook-board` to open
+/// the anchored quick-note popover.
+fn prompt_mark(d: &Shared, anchor: Option<Anchor>) -> Result<()> {
     let dir = match &d.lock().meeting {
         Some(m) if !m.info.stopping => m.info.dir.clone(),
         _ => return Err(anyhow!("no meeting is recording")),
     };
     let at = library::audio_secs(Path::new(&dir));
     let mut st = d.lock();
-    let Some(m) = st.meeting.as_mut().filter(|m| m.info.dir == dir) else {
+    if !st
+        .meeting
+        .as_ref()
+        .is_some_and(|m| m.info.dir == dir && !m.info.stopping)
+    {
         return Err(anyhow!("no meeting is recording"));
+    }
+    to_board(&mut st, Event::PromptMark { anchor, at });
+    Ok(())
+}
+
+/// Resolves an optional `dir` argument to a meeting folder, defaulting to the
+/// active meeting.
+fn target_meeting_dir(d: &Shared, dir: Option<String>) -> Result<PathBuf> {
+    match dir {
+        Some(s) => {
+            let p = paths::expand(&s);
+            Ok(p.canonicalize().unwrap_or(p))
+        }
+        None => match &d.lock().meeting {
+            Some(m) => Ok(PathBuf::from(&m.info.dir)),
+            None => Err(anyhow!("no meeting is recording; pass --dir <folder>")),
+        },
+    }
+}
+
+/// Edits an existing mark (1-based `index`) on the live meeting or on disk,
+/// re-rendering `transcript.md` if `segments.json` exists.
+fn edit_mark(
+    d: &Shared,
+    dir: Option<String>,
+    index: usize,
+    note: Option<String>,
+    kind: Option<MarkKind>,
+) -> Result<String> {
+    if index == 0 {
+        return Err(anyhow!("mark index starts at 1"));
+    }
+    let path = target_meeting_dir(d, dir)?;
+    let is_live = d
+        .lock()
+        .meeting
+        .as_ref()
+        .is_some_and(|m| paths::same(Path::new(&m.info.dir), &path));
+    if is_live {
+        let mut st = d.lock();
+        let Some(m) = st
+            .meeting
+            .as_mut()
+            .filter(|m| paths::same(Path::new(&m.info.dir), &path))
+        else {
+            return Err(anyhow!("meeting is no longer recording"));
+        };
+        let mut marks = m.info.marks.clone();
+        let Some(entry) = marks.get_mut(index - 1) else {
+            return Err(anyhow!("mark {index} not found ({} total)", marks.len()));
+        };
+        if let Some(n) = note {
+            let t = n.trim().to_string();
+            entry.note = (!t.is_empty()).then_some(t);
+        }
+        if let Some(k) = kind {
+            entry.kind = k;
+        }
+        library::write_marks(&path, &marks)?;
+        m.info.marks = marks;
+        refresh(&mut st);
+        return Ok(format!("updated mark {index}"));
+    }
+    let mut marks = library::read_marks(&path);
+    let Some(entry) = marks.get_mut(index - 1) else {
+        return Err(anyhow!("mark {index} not found ({} total)", marks.len()));
     };
-    let mut marks = m.info.marks.clone();
-    marks.push(at);
-    library::write_marks(Path::new(&dir), &marks)?;
-    let n = marks.len();
-    m.info.marks = marks;
-    refresh(&mut st);
-    Ok(format!("mark {n} at {}", time::clock(at)))
+    if let Some(n) = note {
+        let t = n.trim().to_string();
+        entry.note = (!t.is_empty()).then_some(t);
+    }
+    if let Some(k) = kind {
+        entry.kind = k;
+    }
+    library::write_marks(&path, &marks)?;
+    let rerendered = crate::transcribe::rerender(&path)?;
+    rescan(d);
+    if rerendered {
+        Ok(format!(
+            "updated mark {index} and re-rendered transcript.md"
+        ))
+    } else {
+        Ok(format!("updated mark {index}"))
+    }
+}
+
+/// Overrides the meeting title in `meta.json` (and active snapshot),
+/// re-rendering `transcript.md` if `segments.json` exists.
+fn set_title(d: &Shared, dir: Option<String>, title: String) -> Result<String> {
+    let clean = title.trim().to_string();
+    if clean.is_empty() {
+        return Err(anyhow!("title cannot be empty"));
+    }
+    let path = target_meeting_dir(d, dir)?;
+    let mut meta = library::read_meta(&path).unwrap_or_default();
+    meta.title = Some(clean.clone());
+    library::write_meta(&path, &meta)?;
+    let is_live = {
+        let mut st = d.lock();
+        if let Some(m) = st
+            .meeting
+            .as_mut()
+            .filter(|m| paths::same(Path::new(&m.info.dir), &path))
+        {
+            m.info.title = Some(clean.clone());
+            refresh(&mut st);
+            true
+        } else {
+            false
+        }
+    };
+    if is_live {
+        return Ok(format!("title set to {clean}"));
+    }
+    let rerendered = crate::transcribe::rerender(&path)?;
+    rescan(d);
+    if rerendered {
+        Ok(format!(
+            "title set to {clean} and re-rendered transcript.md"
+        ))
+    } else {
+        Ok(format!("title set to {clean}"))
+    }
 }
 
 // ------------------------------------------------------------------- screen
@@ -1221,7 +1506,7 @@ fn after(d: &Shared, ended: Option<Ended>) {
     let Some(e) = ended else {
         return;
     };
-    {
+    let auto_brief = {
         let mut st = d.lock();
         // The worker reports just before it exits.
         if st.direct.as_ref().is_some_and(|(id, _)| Some(*id) == e.run) {
@@ -1232,7 +1517,8 @@ fn after(d: &Shared, ended: Option<Ended>) {
         write_live(&st);
         save_queue(&st);
         refresh(&mut st);
-    }
+        e.ok && st.cfg.brief.enabled
+    };
     let name = Path::new(&e.dir)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1241,6 +1527,9 @@ fn after(d: &Shared, ended: Option<Ended>) {
         notify("Transcript ready", &name, "text-x-generic");
     } else {
         notify("Transcript failed", &name, "dialog-error");
+    }
+    if auto_brief {
+        enqueue_brief(d, &e.dir);
     }
     rescan(d);
     pump(d);
@@ -1301,6 +1590,234 @@ fn watch_job(d: &Shared) {
         ended
     };
     after(d, ended);
+}
+
+// ------------------------------------------------------------------ briefs
+
+fn save_brief_queue(st: &State) {
+    let _ = std::fs::create_dir_all(paths::state_dir());
+    let path = paths::brief_queue_file();
+    let tmp = path.with_extension("tmp");
+    let text = serde_json::to_string_pretty(&st.brief_queue.saved()).unwrap_or_default();
+    let written = std::fs::File::create(&tmp)
+        .and_then(|mut f| f.write_all(text.as_bytes()).and_then(|_| f.sync_all()))
+        .and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = written {
+        log!("cannot save the brief queue: {e}");
+    }
+}
+
+fn load_brief_queue() -> Queue {
+    let path = paths::brief_queue_file();
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Queue::empty(JobKind::Brief);
+    };
+    match serde_json::from_str::<Vec<Job>>(&text) {
+        Ok(jobs) => {
+            let mut q = Queue::load_kind(JobKind::Brief, jobs, |dir| Path::new(dir).is_dir());
+            q.settle(brief_made);
+            q
+        }
+        Err(e) => {
+            let aside = path.with_extension("json.bad");
+            log!(
+                "cannot read the brief queue ({e}); it is now {}",
+                aside.display()
+            );
+            let _ = std::fs::rename(&path, aside);
+            Queue::empty(JobKind::Brief)
+        }
+    }
+}
+
+fn enqueue_brief(d: &Shared, dir: &str) {
+    let meetings = d.lock().cfg.meeting_dir();
+    let dir = paths::under(&meetings, Path::new(dir))
+        .display()
+        .to_string();
+    {
+        let mut st = d.lock();
+        if !st.brief_queue.enqueue(&dir, now()) {
+            return;
+        }
+        save_brief_queue(&st);
+        refresh(&mut st);
+    }
+    pump_brief(d);
+}
+
+fn pump_brief(d: &Shared) {
+    let (id, dir, cfg) = {
+        let mut st = d.lock();
+        if st.closing {
+            return;
+        }
+        let Some((id, dir)) = st.brief_queue.next(now()) else {
+            d.cv.notify_all();
+            return;
+        };
+        refresh(&mut st);
+        (id, dir, st.cfg.clone())
+    };
+    let d = d.clone();
+    std::thread::spawn(move || {
+        let b = &cfg.brief;
+        let use_yard = match b.runner.as_str() {
+            "direct" => false,
+            "switchyard" => true,
+            _ => yard::snapshot().is_some_and(|s| s.task(&b.task).is_some()),
+        };
+        let mut failed = None;
+        if use_yard {
+            let params = BTreeMap::from([("dir".to_string(), yard::dir_param(&dir))]);
+            let run = yard::run(&b.task, &params);
+            let mut st = d.lock();
+            match run {
+                yard::Run::Started => st.brief_queue.began(id, "switchyard"),
+                yard::Run::Busy(_) => {
+                    st.brief_queue
+                        .put_back(id, "Switchyard", now() + YARD_EVERY.as_secs_f64())
+                }
+                yard::Run::Silent => st.brief_queue.put_back(
+                    id,
+                    "Switchyard, which is not answering",
+                    now() + YARD_SILENT,
+                ),
+                yard::Run::Refused(e) => failed = Some(e),
+            }
+        } else if let Err(e) = start_brief_direct(&d, id, &dir) {
+            failed = Some(format!("{e:#}"));
+        }
+        if let Some(e) = failed {
+            let ended = d.lock().brief_queue.end(id, false, Some(e));
+            after_brief(&d, ended);
+            return;
+        }
+        refresh(&mut d.lock());
+        d.cv.notify_all();
+    });
+}
+
+fn start_brief_direct(d: &Shared, id: u64, dir: &str) -> Result<()> {
+    let exe = paths::exe()?;
+    let mut cmd = Command::new(&exe);
+    cmd.arg("brief").arg(dir).stdin(Stdio::null());
+    let _ = std::fs::create_dir_all(paths::state_dir());
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(paths::brief_log())
+    {
+        if let Ok(f2) = f.try_clone() {
+            cmd.stdout(f).stderr(f2);
+        }
+    }
+    let owned = proc::spawn_low(cmd, Sig::Term)?;
+    let mut st = d.lock();
+    if !st.brief_queue.is_out(id) {
+        drop(st);
+        std::thread::spawn(move || owned.reap(Duration::from_secs(5)));
+        return Ok(());
+    }
+    st.brief_queue.began(id, "direct");
+    st.brief_direct = Some((id, owned));
+    write_live(&st);
+    Ok(())
+}
+
+fn finish_brief(d: &Shared, dir: &str, ok: bool, error: Option<String>) {
+    let ended = d.lock().brief_queue.report(dir, ok, error);
+    if ended.is_none() {
+        rescan(d);
+        return;
+    }
+    after_brief(d, ended);
+}
+
+fn after_brief(d: &Shared, ended: Option<Ended>) {
+    let Some(e) = ended else {
+        return;
+    };
+    {
+        let mut st = d.lock();
+        if st
+            .brief_direct
+            .as_ref()
+            .is_some_and(|(id, _)| Some(*id) == e.run)
+        {
+            if let Some((_, o)) = st.brief_direct.take() {
+                std::thread::spawn(move || o.reap(Duration::from_secs(5)));
+            }
+        }
+        write_live(&st);
+        save_brief_queue(&st);
+        refresh(&mut st);
+    }
+    let name = Path::new(&e.dir)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if e.ok {
+        notify("Meeting brief ready", &name, "text-x-generic");
+    } else {
+        notify("Meeting brief failed", &name, "dialog-error");
+    }
+    rescan(d);
+    pump_brief(d);
+}
+
+fn watch_brief_job(d: &Shared) {
+    let Ok(_g) = d.looking_brief.try_lock() else {
+        return;
+    };
+    let (id, job, task) = {
+        let mut st = d.lock();
+        let Some((id, job)) = st.brief_queue.out().map(|(id, j)| (id, j.clone())) else {
+            return;
+        };
+        if job.runner.as_deref() == Some("direct") {
+            let status = st
+                .brief_direct
+                .as_mut()
+                .filter(|(i, _)| *i == id)
+                .and_then(|(_, o)| o.try_wait());
+            if let Some(s) = status {
+                st.brief_direct = None;
+                let ended = st.brief_queue.end(
+                    id,
+                    s.success() && brief_made(&job),
+                    Some(format!(
+                        "logbook brief exited with {s}; see ~/.local/state/logbook/brief.log"
+                    )),
+                );
+                drop(st);
+                after_brief(d, ended);
+            }
+            return;
+        }
+        (id, job, st.cfg.brief.task.clone())
+    };
+    if job.runner.as_deref() != Some("switchyard") {
+        return;
+    }
+    let saw = match yard::snapshot() {
+        None => Saw::Nothing("Switchyard stopped before the brief was done".into()),
+        Some(snap) => match snap.task(&task) {
+            None => Saw::Nothing(format!("Switchyard has no task {task}")),
+            Some(t) if matches!(t.phase.as_str(), "queued" | "waiting" | "building") => {
+                Saw::Busy(snap.behind(&task))
+            }
+            Some(t) => Saw::Idle(t.message.clone()),
+        },
+    };
+    let done = brief_made(&job);
+    let ended = {
+        let mut st = d.lock();
+        let ended = st.brief_queue.look(id, saw, done);
+        refresh(&mut st);
+        ended
+    };
+    after_brief(d, ended);
 }
 
 /// Takes a config that may have changed. A broken one changes nothing.
@@ -1418,17 +1935,21 @@ fn ticker(d: Shared) {
         let mut st = d.lock();
         let recording = st.meeting.is_some() || st.screen.is_some();
         let job = st.queue.running().is_some();
+        let brief_job = st.brief_queue.running().is_some();
         let mut wait = Duration::from_secs(3600);
         if recording {
             wait = Duration::from_secs(1);
         }
-        if job {
+        if job || brief_job {
             wait = wait.min(YARD_EVERY);
         }
         if !cfg!(target_os = "linux") {
             wait = wait.min(CONFIG_EVERY);
         }
         if let Some(t) = st.queue.waits_until().filter(|_| !st.closing) {
+            wait = wait.min(Duration::from_secs_f64((t - now()).clamp(0.0, YARD_SILENT)));
+        }
+        if let Some(t) = st.brief_queue.waits_until().filter(|_| !st.closing) {
             wait = wait.min(Duration::from_secs_f64((t - now()).clamp(0.0, YARD_SILENT)));
         }
         for t in [vox_due(&st), st.dnd_retry].into_iter().flatten() {
@@ -1463,6 +1984,8 @@ fn ticker(d: Shared) {
         }
         let start_job = st.queue.waits_until().is_some_and(|t| now() >= t);
         let check_job = st.queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
+        let start_brief = st.brief_queue.waits_until().is_some_and(|t| now() >= t);
+        let check_brief = st.brief_queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
         refresh(&mut st);
         drop(st);
 
@@ -1482,10 +2005,19 @@ fn ticker(d: Shared) {
         if start_job {
             pump(&d);
         }
-        if check_job {
+        if start_brief {
+            pump_brief(&d);
+        }
+        if check_job || check_brief {
             yard_at = Instant::now();
-            let d = d.clone();
-            std::thread::spawn(move || watch_job(&d));
+            if check_job {
+                let d = d.clone();
+                std::thread::spawn(move || watch_job(&d));
+            }
+            if check_brief {
+                let d = d.clone();
+                std::thread::spawn(move || watch_brief_job(&d));
+            }
         }
         #[cfg(not(target_os = "linux"))]
         if config.0.elapsed() >= CONFIG_EVERY {
@@ -1676,9 +2208,13 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 }
                 return;
             }
-            Request::Toggle { .. } | Request::Show { .. } if !DRAWER => Reply::err(
-                "the drawer is not on this platform yet; `logbook status` shows the same",
-            ),
+            Request::Toggle { .. } | Request::Show { .. } | Request::PromptMark { .. }
+                if !DRAWER =>
+            {
+                Reply::err(
+                    "the drawer is not on this platform yet; `logbook status` shows the same",
+                )
+            }
             Request::Toggle { anchor } => {
                 to_board(&mut d.lock(), Event::Toggle { anchor });
                 Reply::ok()
@@ -1711,7 +2247,17 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 reply_of_start(&d, r)
             }
             Request::Stop { what } => stop(&d, what),
-            Request::Mark => reply_of(mark(&d)),
+            Request::Mark { note, kind, at } => reply_of(mark(&d, note, kind, at)),
+            Request::PromptMark { anchor } => {
+                reply_of(prompt_mark(&d, anchor).map(|()| String::new()))
+            }
+            Request::EditMark {
+                dir,
+                index,
+                note,
+                kind,
+            } => reply_of(edit_mark(&d, dir, index, note, kind)),
+            Request::SetTitle { dir, title } => reply_of(set_title(&d, dir, title)),
             Request::Queue { dir } => {
                 let p = paths::expand(&dir);
                 let live = d.lock().meeting.as_ref().map(|m| m.info.dir.clone());
@@ -1733,6 +2279,27 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                     Reply::ok()
                 } else {
                     Reply::err("nothing to forget (a running transcript cannot be dropped)")
+                }
+            }
+            Request::QueueBrief { dir } => {
+                let p = paths::expand(&dir);
+                let p = p.canonicalize().unwrap_or(p);
+                if library::transcript(&p).is_none() {
+                    Reply::err(format!("{} has no transcript.md yet", paths::tilde(&p)))
+                } else {
+                    enqueue_brief(&d, &p.display().to_string());
+                    Reply::msg("queued for a brief")
+                }
+            }
+            Request::ForgetBrief { dir } => {
+                let mut st = d.lock();
+                let dropped = st.brief_queue.forget(&dir);
+                save_brief_queue(&st);
+                refresh(&mut st);
+                if dropped {
+                    Reply::ok()
+                } else {
+                    Reply::err("nothing to forget (a running brief cannot be dropped)")
                 }
             }
             Request::Rescan => {
@@ -1761,6 +2328,11 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 std::thread::spawn(move || finish(&d2, &dir, ok, error));
                 Reply::ok()
             }
+            Request::BriefFinished { dir, ok, error } => {
+                let d2 = d.clone();
+                std::thread::spawn(move || finish_brief(&d2, &dir, ok, error));
+                Reply::ok()
+            }
         };
         if !send_line(
             &mut writer,
@@ -1783,10 +2355,15 @@ fn recover(d: &Shared) {
         return;
     };
     log!("cleaning up after a daemon that did not stop cleanly");
-    for pgid in [live.meeting_pgid, live.screen_pgid, live.transcribe_pgid]
-        .into_iter()
-        .flatten()
-        .chain(live.other_pgids)
+    for pgid in [
+        live.meeting_pgid,
+        live.screen_pgid,
+        live.transcribe_pgid,
+        live.brief_pgid,
+    ]
+    .into_iter()
+    .flatten()
+    .chain(live.other_pgids)
     {
         proc::end_group(pgid);
     }
@@ -1835,6 +2412,7 @@ fn wind_down(d: &Shared, sig: i32) {
     }
     let late = st.meeting.is_some();
     let direct = st.direct.take();
+    let brief_direct = st.brief_direct.take();
     let saving: Vec<(PathBuf, Option<i32>)> = st
         .saving
         .iter()
@@ -1848,6 +2426,9 @@ fn wind_down(d: &Shared, sig: i32) {
     if let Some((_, mut t)) = direct {
         t.stop(Sig::Term, Duration::from_secs(2));
     }
+    if let Some((_, mut b)) = brief_direct {
+        b.stop(Sig::Term, Duration::from_secs(2));
+    }
     for (path, pgid) in saving {
         if let Some(pgid) = pgid {
             proc::end_group(pgid);
@@ -1860,7 +2441,11 @@ fn wind_down(d: &Shared, sig: i32) {
             swaync("-df");
         }
     }
-    save_queue(&d.lock());
+    {
+        let st = d.lock();
+        save_queue(&st);
+        save_brief_queue(&st);
+    }
     let _ = std::fs::remove_file(paths::live_file());
     let _ = std::fs::remove_file(paths::socket_path());
 }
@@ -1923,6 +2508,7 @@ pub fn run() -> Result<i32> {
         log!("{e}");
     }
     let queue = load_queue();
+    let brief_queue = load_brief_queue();
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
             cfg,
@@ -1940,6 +2526,8 @@ pub fn run() -> Result<i32> {
             vox_since: None,
             queue,
             direct: None,
+            brief_queue,
+            brief_direct: None,
             recordings: vec![],
             history: History::default(),
             dnd_held: false,
@@ -1961,6 +2549,7 @@ pub fn run() -> Result<i32> {
         history_scan: Mutex::new(()),
         library_scan: Mutex::new(()),
         looking: Mutex::new(()),
+        looking_brief: Mutex::new(()),
     });
     #[cfg(unix)]
     on_stop(&d, set);
@@ -2030,6 +2619,7 @@ pub fn run() -> Result<i32> {
         std::thread::spawn(move || ticker(d));
     }
     pump(&d);
+    pump_brief(&d);
     log!("listening on {}", paths::socket_path().display());
     loop {
         match listener.accept() {

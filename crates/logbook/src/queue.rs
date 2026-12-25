@@ -6,7 +6,7 @@
 //! missed answer or a report that came late is not that: the job waits, or
 //! the later word counts.
 
-use logbook_core::model::{Job, JobState};
+use logbook_core::model::{Job, JobKind, JobState};
 use logbook_core::paths;
 use std::path::Path;
 
@@ -48,6 +48,7 @@ pub struct Ended {
 
 #[derive(Debug, Default)]
 pub struct Queue {
+    kind: JobKind,
     jobs: Vec<Job>,
     out: Option<Out>,
     ids: u64,
@@ -63,9 +64,15 @@ impl Queue {
     /// The queue as it was saved: nothing is out any more. A folder that is
     /// not there (a drive not mounted yet) keeps its job, to retry.
     pub fn load(jobs: Vec<Job>, exists: impl Fn(&str) -> bool) -> Queue {
+        Self::load_kind(JobKind::Transcribe, jobs, exists)
+    }
+
+    /// Loads a queue with an explicit `JobKind` (transcribe or brief).
+    pub fn load_kind(kind: JobKind, jobs: Vec<Job>, exists: impl Fn(&str) -> bool) -> Queue {
         let jobs = jobs
             .into_iter()
             .map(|mut j| {
+                j.kind = kind;
                 if !exists(&j.dir) {
                     j.state = JobState::Failed;
                     j.error = Some("its folder is not there (is the drive mounted?)".into());
@@ -76,7 +83,16 @@ impl Queue {
             })
             .collect();
         Queue {
+            kind,
             jobs,
+            ..Default::default()
+        }
+    }
+
+    /// An empty queue tagged with `kind`.
+    pub fn empty(kind: JobKind) -> Queue {
+        Queue {
+            kind,
             ..Default::default()
         }
     }
@@ -91,6 +107,7 @@ impl Queue {
             .iter()
             .map(|j| Job {
                 dir: j.dir.clone(),
+                kind: self.kind,
                 state: match j.state {
                     JobState::Running => JobState::Queued,
                     s => s,
@@ -117,6 +134,7 @@ impl Queue {
     pub fn enqueue(&mut self, dir: &str, now: f64) -> bool {
         let job = Job {
             dir: dir.to_string(),
+            kind: self.kind,
             queued_at: now,
             ..Default::default()
         };
