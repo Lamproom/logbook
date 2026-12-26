@@ -20,6 +20,8 @@ use logbook_core::time::{clock, length, when};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::AtomicBool;
+use std::sync::Arc;
 use std::time::Duration;
 
 pub enum Msg {
@@ -36,6 +38,11 @@ pub enum Msg {
     Quit,
     /// The config changed.
     Reload,
+    /// Background level sample for the active meeting chunk.
+    MeterLevel {
+        path: String,
+        level: f64,
+    },
 }
 
 const MIC: &str = "\u{f036c}";
@@ -289,6 +296,8 @@ pub struct Board {
     clocks: RefCell<Vec<Clock>>,
     meter: Meter,
     meter_path: RefCell<Option<String>>,
+    meter_tx: RefCell<Option<std::sync::mpsc::SyncSender<Option<String>>>>,
+    active_tab: Cell<usize>,
     eta: RefCell<Option<(gtk::Label, Job)>>,
     /// What the user last asked for that did not work, until the drawer
     /// closes.
@@ -454,6 +463,8 @@ impl Board {
             clocks: RefCell::new(vec![]),
             meter: Meter::new(),
             meter_path: RefCell::new(None),
+            meter_tx: RefCell::new(None),
+            active_tab: Cell::new(0),
             eta: RefCell::new(None),
             failed: RefCell::new(None),
             still: Cell::new(false),
@@ -478,6 +489,16 @@ impl Board {
         d
     }
 
+    pub fn open_flag(&self) -> Arc<AtomicBool> {
+        self.shell.open_flag()
+    }
+
+    pub fn enable_idle_exit(&self, app: &gtk::Application, timeout: Duration) {
+        // The daemon owns recording and respawns the drawer on demand;
+        // bar-anchor already blocks exit while the drawer is open.
+        self.shell.enable_idle_exit(app, timeout, || true);
+    }
+
     fn connect(self: &Rc<Self>) {
         // The daemon scans for the drawer while it is open, and hears so
         // again when it comes back.
@@ -489,6 +510,7 @@ impl Board {
         self.shell.on_close(move |_| {
             if let Some(d) = w.upgrade() {
                 d.failed.borrow_mut().take();
+                d.clear_meter_cache();
             }
         });
         // Moves the clocks and the level meter between snapshots.
@@ -653,9 +675,18 @@ impl Board {
         self.shell.quit(&self.app);
     }
 
-    fn select(&self, i: usize) {
+    fn select(self: &Rc<Self>, i: usize) {
+        self.active_tab.set(i);
         self.tabs.select(i);
         self.pages.set_visible_child_name(&i.to_string());
+        if let Some(s) = self.snap.borrow().clone() {
+            self.render_tab(i, &s);
+        }
+        if i == 0 {
+            self.request_meter();
+        } else {
+            self.clear_meter_cache();
+        }
     }
 
     pub fn handle(self: &Rc<Self>, msg: Msg) {
@@ -701,6 +732,15 @@ impl Board {
                 *self.sigs.borrow_mut() = Default::default();
                 if self.shell.is_open() {
                     self.render();
+                }
+            }
+            Msg::MeterLevel { path, level } => {
+                if self.shell.is_open()
+                    && !self.still.get()
+                    && self.active_tab.get() == 0
+                    && self.meter_path.borrow().as_deref() == Some(path.as_str())
+                {
+                    self.meter.push(level);
                 }
             }
         }
@@ -777,11 +817,16 @@ impl Board {
                 at: None,
             }),
             gdk::Key::n => {
-                if let Some(entry) = self.inline_entry.borrow().as_ref() {
+                if snap.as_ref().is_some_and(|s| s.meeting.is_some()) {
                     self.select(0);
-                    entry.grab_focus();
-                } else if snap.as_ref().is_some_and(|s| s.meeting.is_some()) {
-                    self.ask(Request::PromptMark { anchor: None });
+                    if let Some(entry) = self.inline_entry.borrow().as_ref() {
+                        entry.grab_focus();
+                    } else if snap
+                        .as_ref()
+                        .is_some_and(|s| s.meeting.as_ref().is_some_and(|m| !m.stopping))
+                    {
+                        self.ask(Request::PromptMark { anchor: None });
+                    }
                 }
             }
             gdk::Key::s => {
@@ -805,7 +850,9 @@ impl Board {
             .set_geometry(cfg.drawer.width, cfg.drawer.max_height, cfg.drawer.gap);
         self.shell.open(anchor, |opening| {
             if opening == Opening::Fresh {
-                self.select(0);
+                self.active_tab.set(0);
+                self.tabs.select(0);
+                self.pages.set_visible_child_name("0");
             }
             self.render();
         });
@@ -834,6 +881,56 @@ impl Board {
         logbook_core::now() + self.skew.get()
     }
 
+    fn clear_meter_cache(&self) {
+        if let Some(tx) = self.meter_tx.borrow().as_ref() {
+            let _ = tx.try_send(None);
+        }
+    }
+
+    fn request_meter(&self) {
+        if !self.shell.is_open() || self.still.get() || self.active_tab.get() != 0 {
+            return;
+        }
+        let Some(path) = self.meter_path.borrow().clone() else {
+            self.meter.clear();
+            self.clear_meter_cache();
+            return;
+        };
+        let mut slot = self.meter_tx.borrow_mut();
+        if slot.is_none() {
+            let (m_tx, m_rx) = std::sync::mpsc::sync_channel::<Option<String>>(1);
+            let out_tx = self.tx.clone();
+            if std::thread::Builder::new()
+                .name("logbook-meter".into())
+                .spawn(move || {
+                    let mut cache = None;
+                    while let Ok(req) = m_rx.recv() {
+                        match req {
+                            Some(p) => {
+                                let level = logbook_core::media::tail_level_cached(
+                                    Path::new(&p),
+                                    &mut cache,
+                                    0.1,
+                                )
+                                .unwrap_or(0.0);
+                                let _ = out_tx.send_blocking(Msg::MeterLevel { path: p, level });
+                            }
+                            None => {
+                                cache = None;
+                            }
+                        }
+                    }
+                })
+                .is_ok()
+            {
+                *slot = Some(m_tx);
+            }
+        }
+        if let Some(tx) = slot.as_ref() {
+            let _ = tx.try_send(Some(path));
+        }
+    }
+
     fn tick(&self) {
         if self.still.get() {
             return;
@@ -849,13 +946,7 @@ impl Board {
                 None => String::new(),
             });
         }
-        let path = self.meter_path.borrow().clone();
-        match path {
-            Some(p) => self
-                .meter
-                .push(logbook_core::media::tail_level(Path::new(&p), 0.1).unwrap_or(0.0)),
-            None => self.meter.clear(),
-        }
+        self.request_meter();
     }
 
     fn bind(self: &Rc<Self>, b: &gtk::Button, f: impl Fn(&Rc<Board>) + 'static) {
@@ -912,14 +1003,23 @@ impl Board {
                 .unwrap_or_else(|| "~".into())
         ));
 
-        self.render_live(&s);
-        self.render_others(&s);
-        self.render_work(&s);
-        self.render_recent(&s);
-        self.render_recordings(&s);
-        self.render_transcripts(&s);
-        self.render_dictations(&s);
+        self.render_tab(self.active_tab.get(), &s);
         self.tick();
+    }
+
+    fn render_tab(self: &Rc<Self>, tab: usize, s: &Snapshot) {
+        match tab {
+            0 => {
+                self.render_live(s);
+                self.render_others(s);
+                self.render_work(s);
+                self.render_recent(s);
+            }
+            1 => self.render_recordings(s),
+            2 => self.render_transcripts(s),
+            3 => self.render_dictations(s),
+            _ => {}
+        }
     }
 
     /// No daemon: nothing records, and nothing here is known.
@@ -931,6 +1031,8 @@ impl Board {
         *self.sigs.borrow_mut() = Default::default();
         self.clocks.borrow_mut().clear();
         *self.meter_path.borrow_mut() = None;
+        *self.inline_entry.borrow_mut() = None;
+        self.clear_meter_cache();
         *self.eta.borrow_mut() = None;
         for b in [
             &self.live,
@@ -998,7 +1100,12 @@ impl Board {
                 }
             }
             row.append(&self.meter.area);
-            *self.meter_path.borrow_mut() = Some(m.chunk_path.clone());
+            if !m.stopping {
+                *self.meter_path.borrow_mut() = Some(m.chunk_path.clone());
+            } else {
+                self.meter.clear();
+                self.clear_meter_cache();
+            }
             c.append(&row);
 
             if !m.stopping {
@@ -1007,11 +1114,13 @@ impl Board {
                 tag_btn.add_css_class("tag-chip");
                 tag_btn.set_focus_on_click(false);
                 tag_btn.set_tooltip_text(Some("Cycle mark kind"));
-                let tag_ref = tag_btn.clone();
+                let tag_ref = tag_btn.downgrade();
                 self.bind(&tag_btn, move |d| {
                     let next = d.inline_kind.get().next();
                     d.inline_kind.set(next);
-                    tag_ref.set_label(next.as_str());
+                    if let Some(btn) = tag_ref.upgrade() {
+                        btn.set_label(next.as_str());
+                    }
                 });
                 let entry = gtk::Entry::new();
                 entry.add_css_class("note-entry");
@@ -1019,10 +1128,12 @@ impl Board {
                 entry.set_placeholder_text(Some("Quick note aside (press n)..."));
                 let submit_entry: Rc<dyn Fn()> = Rc::new({
                     let w = Rc::downgrade(self);
-                    let e_ref = entry.clone();
+                    let e_ref = entry.downgrade();
                     move || {
-                        let Some(d) = w.upgrade() else { return };
-                        let txt = e_ref.text().trim().to_string();
+                        let (Some(d), Some(e)) = (w.upgrade(), e_ref.upgrade()) else {
+                            return;
+                        };
+                        let txt = e.text().trim().to_string();
                         let note = (!txt.is_empty()).then_some(txt);
                         let kind = Some(d.inline_kind.get());
                         d.ask(Request::Mark {
@@ -1030,7 +1141,7 @@ impl Board {
                             kind,
                             at: None,
                         });
-                        e_ref.set_text("");
+                        e.set_text("");
                     }
                 });
                 let submit_on_activate = Rc::clone(&submit_entry);

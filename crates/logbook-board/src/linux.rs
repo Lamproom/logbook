@@ -62,19 +62,21 @@ pub fn main() -> glib::ExitCode {
             eprintln!("logbook-board: this compositor does not support wlr-layer-shell");
         }
         let (tx, rx) = async_channel::unbounded::<Msg>();
-        // One drawer open at a time across the apps: another app's drawer
-        // opening closes this one. A render stays out of it.
-        let drawers = if render.is_none() {
-            boot::join_drawers("logbook", &tx, || Msg::OtherDrawerOpened)
-        } else {
-            None
-        };
         let board = Board::new(
             app,
             tx.clone(),
             render.is_none() && layer_shell,
             render.is_none(),
         );
+        // One drawer open at a time across the apps: another app's drawer
+        // opening closes this one (only while open, keeping the loop asleep
+        // while hidden). A render stays out of it and skips idle exit.
+        let drawers = if render.is_none() {
+            board.enable_idle_exit(app, std::time::Duration::from_secs(600));
+            boot::join_drawers_when("logbook", board.open_flag(), &tx, || Msg::OtherDrawerOpened)
+        } else {
+            None
+        };
         {
             let board = board.clone();
             boot::on_terminate(move || board.quit());

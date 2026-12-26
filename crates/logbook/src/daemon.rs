@@ -36,6 +36,7 @@ use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -192,9 +193,10 @@ struct State {
     dnd_tries: u32,
     problem: Option<String>,
     snap: Snapshot,
-    boards: Vec<Stream>,
-    bars: Vec<Stream>,
+    levels: Vec<f64>,
     bar_line: String,
+    bar_seq: u64,
+    snap_seq: u64,
     pending: Option<Event>,
     board_started: Option<Instant>,
     visible: bool,
@@ -203,15 +205,30 @@ struct State {
     graph: Option<crate::micwatch::Seen>,
 }
 
+#[derive(Default)]
+struct Outbox {
+    boards: Vec<Stream>,
+    bars: Vec<Stream>,
+    bar_seq: u64,
+    snap_seq: u64,
+}
+
 pub struct Daemon {
     state: Mutex<State>,
     cv: Condvar,
+    /// Serializes subscriber writes and keeps broadcasts outside `state`.
+    /// Lock order: `outbox` may acquire `state`, never the reverse.
+    outbox: Mutex<Outbox>,
+    /// Cached WAV header for periodic bar level sampling outside `state`.
+    wav_cache: Mutex<Option<logbook_core::media::WavCache>>,
     /// Serializes do not disturb changes, which run outside the state lock.
     dnd: Mutex<()>,
     /// Serializes history reads, so a slow one never lands after a newer
     /// one, and scans of the recordings the same way.
     history_scan: Mutex<()>,
-    library_scan: Mutex<()>,
+    library_scan: Mutex<library::ScanCache>,
+    /// True while voxtype's history inotify watch is active.
+    history_watched: AtomicBool,
     /// Held while Switchyard is asked about a transcript or brief.
     looking: Mutex<()>,
     looking_brief: Mutex<()>,
@@ -307,8 +324,17 @@ fn brief_state(jobs: &[Job], r: &Recording) -> BriefState {
     }
 }
 
-/// Recomputes the snapshot and pushes what changed. A clock that only moved
-/// is not a change: the drawer keeps its own.
+fn update_bar_line(st: &mut State) {
+    let bar =
+        serde_json::to_string(&crate::bar::line(&st.snap, &st.cfg, &st.levels)).unwrap_or_default();
+    if bar != st.bar_line {
+        st.bar_line = bar;
+        st.bar_seq = st.bar_seq.wrapping_add(1);
+    }
+}
+
+/// Recomputes the snapshot and bar line in memory without disk or socket I/O.
+/// Call [`flush`] (or [`flush_levels`]) after dropping the state lock.
 fn refresh(st: &mut State) {
     let t = now();
     let mut recordings = st.recordings.clone();
@@ -335,23 +361,86 @@ fn refresh(st: &mut State) {
         problem: st.problem.clone(),
     };
     snap.lamp = model::lamp(&snap);
-    let levels = st
-        .meeting
-        .as_ref()
-        .map(|m| logbook_core::media::tail_levels(Path::new(&m.info.chunk_path), 5, 0.25))
-        .unwrap_or_default();
-    let bar = serde_json::to_string(&crate::bar::line(&snap, &st.cfg, &levels)).unwrap_or_default();
-    if bar != st.bar_line {
-        st.bar_line = bar.clone();
-        broadcast(&mut st.bars, &bar);
+    if st.meeting.is_none() {
+        st.levels.clear();
     }
-    if !st.boards.is_empty() && !st.snap.same_but_for_now(&snap) {
-        let ev = event_line(&Event::Snapshot {
-            snapshot: Box::new(snap.clone()),
-        });
-        broadcast(&mut st.boards, &ev);
+    if !st.snap.same_but_for_now(&snap) {
+        st.snap_seq = st.snap_seq.wrapping_add(1);
     }
     st.snap = snap;
+    update_bar_line(st);
+}
+
+fn flush_inner(d: &Shared, sample_levels: bool) {
+    let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
+    let sampled = if sample_levels {
+        let (chunk, want_levels) = {
+            let st = d.lock();
+            let chunk = st.meeting.as_ref().map(|m| m.info.chunk_path.clone());
+            (chunk, !out.bars.is_empty())
+        };
+        match (chunk, want_levels) {
+            (Some(path), true) => {
+                let mut cache = d.wav_cache.lock().unwrap_or_else(|e| e.into_inner());
+                let lv =
+                    logbook_core::media::tail_levels_cached(Path::new(&path), &mut cache, 5, 0.25);
+                Some((path, lv))
+            }
+            (None, _) => {
+                *d.wav_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                None
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let (bar_send, snap_send) = {
+        let mut st = d.lock();
+        if let Some((path, lv)) = sampled {
+            if st
+                .meeting
+                .as_ref()
+                .is_some_and(|m| m.info.chunk_path == path)
+            {
+                st.levels = lv;
+                update_bar_line(&mut st);
+            }
+        }
+        let bar_send = if st.bar_seq != out.bar_seq && !st.bar_line.is_empty() {
+            out.bar_seq = st.bar_seq;
+            Some(st.bar_line.clone())
+        } else {
+            None
+        };
+        let snap_send = if st.snap_seq != out.snap_seq && !out.boards.is_empty() {
+            out.snap_seq = st.snap_seq;
+            Some(event_line(&Event::Snapshot {
+                snapshot: Box::new(st.snap.clone()),
+            }))
+        } else {
+            None
+        };
+        (bar_send, snap_send)
+    };
+    if let Some(bar) = bar_send {
+        broadcast(&mut out.bars, &bar);
+    }
+    if let Some(ev) = snap_send {
+        broadcast(&mut out.boards, &ev);
+    }
+}
+
+fn flush(d: &Shared) {
+    flush_inner(d, false);
+}
+
+fn flush_levels(d: &Shared) {
+    flush_inner(d, true);
+}
+
+fn should_rescan_history(watched: bool, known: bool) -> bool {
+    !(watched && known)
 }
 
 fn write_live(st: &State) {
@@ -447,7 +536,7 @@ fn brief_made(j: &Job) -> bool {
 fn rescan(d: &Shared) {
     let d = d.clone();
     std::thread::spawn(move || {
-        let _g = d.library_scan.lock().unwrap_or_else(|e| e.into_inner());
+        let mut cache = d.library_scan.lock().unwrap_or_else(|e| e.into_inner());
         let (meetings, screens, limit, skip) = {
             let st = d.lock();
             let mut skip = vec![];
@@ -466,7 +555,8 @@ fn rescan(d: &Shared) {
             )
         };
         let skip: Vec<&str> = skip.iter().map(String::as_str).collect();
-        let list = library::scan(&meetings, &screens, limit, &skip);
+        let list = cache.scan(&meetings, &screens, limit, &skip);
+        drop(cache);
         // Jobs whose transcript or brief was made by a worker nobody heard from.
         let (waiting, brief_waiting) = {
             let st = d.lock();
@@ -490,6 +580,8 @@ fn rescan(d: &Shared) {
             save_brief_queue(&st);
         }
         refresh(&mut st);
+        drop(st);
+        flush(&d);
     });
 }
 
@@ -528,6 +620,8 @@ fn rescan_history(d: &Shared) {
         if st.history != history {
             st.history = history;
             refresh(&mut st);
+            drop(st);
+            flush(&d);
         }
     });
 }
@@ -566,6 +660,8 @@ fn sync_dnd(d: &Shared) {
             st.dnd_tries = 0;
             write_live(&st);
             refresh(&mut st);
+            drop(st);
+            flush(d);
         }
     } else if !want && held {
         let off = swaync("-df") == Some(false);
@@ -583,6 +679,8 @@ fn sync_dnd(d: &Shared) {
         write_live(&st);
         refresh(&mut st);
         d.cv.notify_all();
+        drop(st);
+        flush(d);
     }
 }
 
@@ -680,6 +778,7 @@ fn start_meeting(d: &Shared) -> Result<String> {
         d.cv.notify_all();
         r
     };
+    flush(d);
     let (dir, t, source_label) = started?;
     sync_dnd(d);
     let d_meta = d.clone();
@@ -734,6 +833,8 @@ fn lookup_timetable_meta(
         m.info.calendar_summary = summary;
         write_live(&st);
         refresh(&mut st);
+        drop(st);
+        flush(&d);
     }
 }
 
@@ -800,6 +901,7 @@ fn rotate(d: &Shared, st: &mut State) {
             refresh(st);
             d.cv.notify_all();
         }
+        flush(&d);
         let retired = old.as_ref().and_then(|(_, pid)| *pid);
         if let Some((mut rec, _)) = old {
             rec.stop();
@@ -817,6 +919,8 @@ fn rotate(d: &Shared, st: &mut State) {
         write_live(&st);
         refresh(&mut st);
         d.cv.notify_all();
+        drop(st);
+        flush(&d);
     });
 }
 
@@ -853,6 +957,7 @@ fn end_meeting(d: &Shared) -> Option<Stopped> {
         let m = st.meeting.as_mut()?;
         (m.info.dir.clone(), m.rec.take())
     };
+    flush(d);
     if let Some(mut rec) = rec {
         rec.stop();
     }
@@ -874,6 +979,9 @@ fn end_meeting(d: &Shared) -> Option<Stopped> {
     write_live(&st);
     refresh(&mut st);
     d.cv.notify_all();
+    drop(st);
+    *d.wav_cache.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    flush(d);
     Some(Stopped {
         dir,
         chunks,
@@ -976,6 +1084,8 @@ fn mark(
         .unwrap_or(marks.len());
     m.info.marks = marks;
     refresh(&mut st);
+    drop(st);
+    flush(d);
     let mut msg = format!("mark {n} at {}", time::clock(at));
     if kind != MarkKind::Mark {
         msg.push_str(&format!(" [{}]", kind.as_str()));
@@ -994,7 +1104,7 @@ fn prompt_mark(d: &Shared, anchor: Option<Anchor>) -> Result<()> {
         _ => return Err(anyhow!("no meeting is recording")),
     };
     let at = library::audio_secs(Path::new(&dir));
-    let mut st = d.lock();
+    let st = d.lock();
     if !st
         .meeting
         .as_ref()
@@ -1002,7 +1112,8 @@ fn prompt_mark(d: &Shared, anchor: Option<Anchor>) -> Result<()> {
     {
         return Err(anyhow!("no meeting is recording"));
     }
-    to_board(&mut st, Event::PromptMark { anchor, at });
+    drop(st);
+    to_board(d, Event::PromptMark { anchor, at });
     Ok(())
 }
 
@@ -1062,6 +1173,8 @@ fn edit_mark(
         library::write_marks(&path, &marks)?;
         m.info.marks = marks;
         refresh(&mut st);
+        drop(st);
+        flush(d);
         return Ok(format!("updated mark {index}"));
     }
     let mut marks = library::read_marks(&path);
@@ -1113,6 +1226,7 @@ fn set_title(d: &Shared, dir: Option<String>, title: String) -> Result<String> {
         }
     };
     if is_live {
+        flush(d);
         return Ok(format!("title set to {clean}"));
     }
     let rerendered = crate::transcribe::rerender(&path)?;
@@ -1193,6 +1307,7 @@ fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
         refresh(&mut st);
         d.cv.notify_all();
     }
+    flush(d);
     sync_dnd(d);
     Ok("recording the screen".into())
 }
@@ -1230,6 +1345,8 @@ fn end_screen(d: &Shared, grace: Duration) -> Option<Result<Screen, String>> {
     write_live(&st);
     refresh(&mut st);
     d.cv.notify_all();
+    drop(st);
+    flush(d);
     ended.map(Ok)
 }
 
@@ -1259,6 +1376,8 @@ fn stop_screen(d: &Shared) -> Option<String> {
             }
             write_live(&st);
             refresh(&mut st);
+            drop(st);
+            flush(&d2);
         }
         if there {
             let len = logbook_core::media::read_mp4(path)
@@ -1381,6 +1500,7 @@ fn enqueue(d: &Shared, dir: &str) {
         save_queue(&st);
         refresh(&mut st);
     }
+    flush(d);
     pump(d);
 }
 
@@ -1399,6 +1519,7 @@ fn pump(d: &Shared) {
         refresh(&mut st);
         (id, dir, st.cfg.clone())
     };
+    flush(d);
     let d = d.clone();
     std::thread::spawn(move || {
         let t = &cfg.transcribe;
@@ -1435,7 +1556,11 @@ fn pump(d: &Shared) {
             after(&d, ended);
             return;
         }
-        refresh(&mut d.lock());
+        {
+            let mut st = d.lock();
+            refresh(&mut st);
+        }
+        flush(&d);
         d.cv.notify_all();
     });
 }
@@ -1519,6 +1644,7 @@ fn after(d: &Shared, ended: Option<Ended>) {
         refresh(&mut st);
         e.ok && st.cfg.brief.enabled
     };
+    flush(d);
     let name = Path::new(&e.dir)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1589,6 +1715,7 @@ fn watch_job(d: &Shared) {
         refresh(&mut st);
         ended
     };
+    flush(d);
     after(d, ended);
 }
 
@@ -1643,6 +1770,7 @@ fn enqueue_brief(d: &Shared, dir: &str) {
         save_brief_queue(&st);
         refresh(&mut st);
     }
+    flush(d);
     pump_brief(d);
 }
 
@@ -1659,6 +1787,7 @@ fn pump_brief(d: &Shared) {
         refresh(&mut st);
         (id, dir, st.cfg.clone())
     };
+    flush(d);
     let d = d.clone();
     std::thread::spawn(move || {
         let b = &cfg.brief;
@@ -1693,7 +1822,11 @@ fn pump_brief(d: &Shared) {
             after_brief(&d, ended);
             return;
         }
-        refresh(&mut d.lock());
+        {
+            let mut st = d.lock();
+            refresh(&mut st);
+        }
+        flush(&d);
         d.cv.notify_all();
     });
 }
@@ -1753,6 +1886,7 @@ fn after_brief(d: &Shared, ended: Option<Ended>) {
         save_brief_queue(&st);
         refresh(&mut st);
     }
+    flush(d);
     let name = Path::new(&e.dir)
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -1817,6 +1951,7 @@ fn watch_brief_job(d: &Shared) {
         refresh(&mut st);
         ended
     };
+    flush(d);
     after_brief(d, ended);
 }
 
@@ -1838,6 +1973,7 @@ fn config_changed(d: &Shared) {
     recompute_mic(&mut st);
     refresh(&mut st);
     drop(st);
+    flush(d);
     if lists {
         rescan(d);
     }
@@ -1986,8 +2122,14 @@ fn ticker(d: Shared) {
         let check_job = st.queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
         let start_brief = st.brief_queue.waits_until().is_some_and(|t| now() >= t);
         let check_brief = st.brief_queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
+        let has_meeting = st.meeting.is_some();
         refresh(&mut st);
         drop(st);
+        if has_meeting {
+            flush_levels(&d);
+        } else {
+            flush(&d);
+        }
 
         if let Some(e) = say {
             notify("Nothing is being recorded", &e, "dialog-error");
@@ -2071,8 +2213,9 @@ fn spawn_board() {
     }
 }
 
-fn to_board(st: &mut State, ev: Event) {
-    if broadcast(&mut st.boards, &event_line(&ev)) > 0 {
+fn to_board(d: &Shared, ev: Event) {
+    let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
+    if broadcast(&mut out.boards, &event_line(&ev)) > 0 {
         return;
     }
     let show = match ev {
@@ -2085,12 +2228,21 @@ fn to_board(st: &mut State, ev: Event) {
     if !DRAWER {
         return;
     }
-    st.pending = Some(show);
-    if st
-        .board_started
-        .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
-    {
-        st.board_started = Some(Instant::now());
+    let should_spawn = {
+        let mut st = d.lock();
+        st.pending = Some(show);
+        if st
+            .board_started
+            .is_none_or(|t| t.elapsed() > Duration::from_secs(5))
+        {
+            st.board_started = Some(Instant::now());
+            true
+        } else {
+            false
+        }
+    };
+    drop(out);
+    if should_spawn {
         spawn_board();
     }
 }
@@ -2113,6 +2265,7 @@ fn reply_of_start(d: &Shared, r: Result<String>) -> Reply {
         st.problem = Some(e.clone());
         refresh(&mut st);
         drop(st);
+        flush(d);
         notify("Recording did not start", &e, "dialog-error");
     }
     reply_of(r)
@@ -2176,33 +2329,45 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
             Request::Snapshot => {
                 let mut st = d.lock();
                 refresh(&mut st);
+                let snap = st.snap.clone();
+                drop(st);
+                flush(&d);
                 Reply {
-                    snapshot: Some(Box::new(st.snap.clone())),
+                    snapshot: Some(Box::new(snap)),
                     ..Reply::ok()
                 }
             }
             Request::Subscribe { kind } => {
                 let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
-                let mut st = d.lock();
+                let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
                 match kind {
                     SubKind::Board => {
+                        let (snap, pending) = {
+                            let mut st = d.lock();
+                            out.snap_seq = st.snap_seq;
+                            (st.snap.clone(), st.pending.take())
+                        };
                         let mut ok = send_line(
                             &mut writer,
                             &event_line(&Event::Snapshot {
-                                snapshot: Box::new(st.snap.clone()),
+                                snapshot: Box::new(snap),
                             }),
                         );
-                        if let Some(p) = st.pending.take() {
+                        if let Some(p) = pending {
                             ok &= send_line(&mut writer, &event_line(&p));
                         }
                         if ok {
-                            st.boards.push(writer);
+                            out.boards.push(writer);
                         }
                     }
                     SubKind::Bar => {
-                        let line = st.bar_line.clone();
+                        let line = {
+                            let st = d.lock();
+                            out.bar_seq = st.bar_seq;
+                            st.bar_line.clone()
+                        };
                         if line.is_empty() || send_line(&mut writer, &line) {
-                            st.bars.push(writer);
+                            out.bars.push(writer);
                         }
                     }
                 }
@@ -2216,26 +2381,32 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 )
             }
             Request::Toggle { anchor } => {
-                to_board(&mut d.lock(), Event::Toggle { anchor });
+                to_board(&d, Event::Toggle { anchor });
                 Reply::ok()
             }
             Request::Show { anchor } => {
-                to_board(&mut d.lock(), Event::Show { anchor });
+                to_board(&d, Event::Show { anchor });
                 Reply::ok()
             }
             Request::Hide => {
-                let mut st = d.lock();
-                st.pending = None;
-                broadcast(&mut st.boards, &event_line(&Event::Hide));
+                let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                d.lock().pending = None;
+                broadcast(&mut out.boards, &event_line(&Event::Hide));
                 Reply::ok()
             }
             Request::BoardVisible { visible } => {
                 let mut st = d.lock();
                 st.visible = visible;
+                let need_history = should_rescan_history(
+                    d.history_watched.load(Ordering::Acquire),
+                    st.history.known,
+                );
                 drop(st);
                 if visible {
                     rescan(&d);
-                    rescan_history(&d);
+                    if need_history {
+                        rescan_history(&d);
+                    }
                 }
                 Reply::ok()
             }
@@ -2275,6 +2446,8 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 let dropped = st.queue.forget(&dir);
                 save_queue(&st);
                 refresh(&mut st);
+                drop(st);
+                flush(&d);
                 if dropped {
                     Reply::ok()
                 } else {
@@ -2296,6 +2469,8 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 let dropped = st.brief_queue.forget(&dir);
                 save_brief_queue(&st);
                 refresh(&mut st);
+                drop(st);
+                flush(&d);
                 if dropped {
                     Reply::ok()
                 } else {
@@ -2315,11 +2490,15 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 total_secs,
             } => {
                 let mut st = d.lock();
-                if st
-                    .queue
-                    .progress(&dir, (done, total), (done_secs, total_secs), now())
-                {
+                let changed =
+                    st.queue
+                        .progress(&dir, (done, total), (done_secs, total_secs), now());
+                if changed {
                     refresh(&mut st);
+                }
+                drop(st);
+                if changed {
+                    flush(&d);
                 }
                 Reply::ok()
             }
@@ -2535,9 +2714,10 @@ pub fn run() -> Result<i32> {
             dnd_tries: 0,
             problem: None,
             snap: Snapshot::default(),
-            boards: vec![],
-            bars: vec![],
+            levels: vec![],
             bar_line: String::new(),
+            bar_seq: 0,
+            snap_seq: 0,
             pending: None,
             board_started: None,
             visible: false,
@@ -2545,9 +2725,12 @@ pub fn run() -> Result<i32> {
             graph: None,
         }),
         cv: Condvar::new(),
+        outbox: Mutex::new(Outbox::default()),
+        wav_cache: Mutex::new(None),
         dnd: Mutex::new(()),
         history_scan: Mutex::new(()),
-        library_scan: Mutex::new(()),
+        library_scan: Mutex::new(library::ScanCache::default()),
+        history_watched: AtomicBool::new(false),
         looking: Mutex::new(()),
         looking_brief: Mutex::new(()),
     });
@@ -2560,6 +2743,7 @@ pub fn run() -> Result<i32> {
         let mut st = d.lock();
         refresh(&mut st);
     }
+    flush(&d);
     rescan(&d);
     rescan_history(&d);
     {
@@ -2576,11 +2760,16 @@ pub fn run() -> Result<i32> {
                     let before = st.mic.clone();
                     let known = st.mic_known;
                     recompute_mic(&mut st);
-                    if st.mic != before || st.mic_known != known {
+                    let changed = st.mic != before || st.mic_known != known;
+                    if changed {
                         refresh(&mut st);
                     }
                     if vox_due(&st).is_some() {
                         d.cv.notify_all();
+                    }
+                    drop(st);
+                    if changed {
+                        flush(&d);
                     }
                 })
             })?;
@@ -2591,7 +2780,8 @@ pub fn run() -> Result<i32> {
         std::thread::spawn(move || {
             crate::voxwatch::watch(|state| {
                 let mut st = d.lock();
-                if st.dictation != state {
+                let changed = st.dictation != state;
+                if changed {
                     st.dictation = state;
                     recompute_mic(&mut st);
                     refresh(&mut st);
@@ -2599,13 +2789,22 @@ pub fn run() -> Result<i32> {
                         d.cv.notify_all();
                     }
                 }
+                drop(st);
+                if changed {
+                    flush(&d);
+                }
             })
         });
     }
     #[cfg(target_os = "linux")]
     {
         let d = d.clone();
-        std::thread::spawn(move || crate::voxwatch::watch_history(|| rescan_history(&d)));
+        std::thread::spawn(move || {
+            crate::voxwatch::watch_history(
+                |active| d.history_watched.store(active, Ordering::Release),
+                || rescan_history(&d),
+            )
+        });
     }
     #[cfg(target_os = "linux")]
     {
@@ -2673,5 +2872,13 @@ mod tests {
             serde_json::from_str(r#"{"meeting":"/m","meeting_pgid":7,"dnd_held":true}"#).unwrap();
         assert_eq!(l.meeting_pgid, Some(7));
         assert!(l.dnd_held && l.other_pgids.is_empty());
+    }
+
+    #[test]
+    fn board_visible_skips_history_only_when_watched_and_known() {
+        assert!(!should_rescan_history(true, true));
+        assert!(should_rescan_history(true, false));
+        assert!(should_rescan_history(false, true));
+        assert!(should_rescan_history(false, false));
     }
 }

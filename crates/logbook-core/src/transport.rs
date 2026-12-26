@@ -49,18 +49,33 @@ fn parse_endpoint(text: &str) -> Option<(u16, String)> {
     Some((port, token))
 }
 
-/// Connects to the Logbook daemon.
-pub fn connect() -> Result<Stream> {
+/// Connects to the Logbook daemon with an optional read/write timeout.
+pub fn connect_timeout(timeout: Option<Duration>) -> Result<Stream> {
     if let Some(p) = crate::paths::runtime_dir_problem(&crate::paths::runtime_dir()) {
         return Err(anyhow!("not talking to a daemon there: {p}"));
     }
     let path = crate::paths::socket_path();
-    connect_to(&path, None).map_err(|_| {
+    connect_to(&path, timeout).map_err(|_| {
         anyhow!(
             "cannot reach the Logbook daemon at {} (start it with `logbook daemon`)",
             path.display()
         )
     })
+}
+
+/// Connects to the Logbook daemon if reachable. Returns `Ok(None)` when no
+/// daemon answers on the socket, and `Err` for runtime-dir problems.
+pub fn connect_if_running(timeout: Option<Duration>) -> Result<Option<Stream>> {
+    if let Some(p) = crate::paths::runtime_dir_problem(&crate::paths::runtime_dir()) {
+        return Err(anyhow!("not talking to a daemon there: {p}"));
+    }
+    let path = crate::paths::socket_path();
+    Ok(connect_to(&path, timeout).ok())
+}
+
+/// Connects to the Logbook daemon.
+pub fn connect() -> Result<Stream> {
+    connect_timeout(None)
 }
 
 pub fn daemon_alive() -> bool {

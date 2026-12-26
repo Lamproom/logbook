@@ -203,9 +203,10 @@ pub fn run(args: &[String]) -> Result<i32> {
             }
         }
         Some("hide") => {
-            if logbook_core::transport::daemon_alive() {
-                send(&Request::Hide)?;
-            }
+            let _ = logbook_core::protocol::request_if_running(
+                &Request::Hide,
+                Duration::from_secs(15),
+            )?;
             Ok(0)
         }
         Some("start") => {
@@ -217,17 +218,29 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         Some("stop") => {
             let (wlist, _) = parse_opts("stop", rest, false)?;
-            if !logbook_core::transport::daemon_alive() {
-                println!("nothing is recording");
-                return Ok(0);
+            match logbook_core::protocol::request_if_running(
+                &Request::Stop {
+                    what: what(&wlist)?,
+                },
+                Duration::from_secs(15),
+            )? {
+                Some(r) => match r.error {
+                    Some(e) => Err(anyhow!(e)),
+                    None => {
+                        if let Some(m) = r.message.filter(|m| !m.is_empty()) {
+                            println!("{m}");
+                        }
+                        Ok(0)
+                    }
+                },
+                None => {
+                    println!("nothing is recording");
+                    Ok(0)
+                }
             }
-            say(Request::Stop {
-                what: what(&wlist)?,
-            })
         }
         Some("mark") => {
             let (wlist, kv) = parse_opts("mark", rest, true)?;
-            ensure_daemon()?;
             if flag(rest, "--prompt") {
                 if !LINUX {
                     return Err(anyhow!(
@@ -236,7 +249,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 }
                 let (cfg, _) = Config::load();
                 let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(rest, "--center"));
-                return say(Request::PromptMark { anchor });
+                return say_ensuring(Request::PromptMark { anchor });
             }
             let kind = match opt_value(&kv, "--kind") {
                 Some(s) => Some(MarkKind::parse(&s).ok_or_else(|| {
@@ -253,7 +266,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             };
             let joined = wlist.join(" ");
             let note = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
-            say(Request::Mark { note, kind, at })
+            say_ensuring(Request::Mark { note, kind, at })
         }
         Some("dictate") => {
             if !LINUX {
@@ -274,8 +287,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| anyhow!("usage: logbook queue <dir>"))?;
             let dir = paths::expand(dir);
             let dir = dir.canonicalize().unwrap_or(dir);
-            ensure_daemon()?;
-            say(Request::Queue {
+            say_ensuring(Request::Queue {
                 dir: dir.display().to_string(),
             })
         }
@@ -298,8 +310,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| anyhow!("usage: logbook queue-brief <dir>"))?;
             let dir = paths::expand(dir);
             let dir = dir.canonicalize().unwrap_or(dir);
-            ensure_daemon()?;
-            say(Request::QueueBrief {
+            say_ensuring(Request::QueueBrief {
                 dir: dir.display().to_string(),
             })
         }
@@ -332,8 +343,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                 ),
                 Some(d) => Some(d.to_string()),
             };
-            ensure_daemon()?;
-            say(Request::SetTitle { dir, title })
+            say_ensuring(Request::SetTitle { dir, title })
         }
         Some("list" | "ls") => {
             let _ = parse_opts("list", rest, false)?;
@@ -359,22 +369,39 @@ pub fn run(args: &[String]) -> Result<i32> {
     }
 }
 
-fn send(req: &Request) -> Result<Option<String>> {
-    let r = logbook_core::protocol::request(req)?;
+fn request_ensuring(req: &Request) -> Result<logbook_core::protocol::Reply> {
+    match logbook_core::protocol::request_if_running(req, Duration::from_secs(15))? {
+        Some(r) => Ok(r),
+        None => {
+            ensure_daemon()?;
+            logbook_core::protocol::request(req)
+        }
+    }
+}
+
+fn send_ensuring(req: &Request) -> Result<Option<String>> {
+    let r = request_ensuring(req)?;
     match r.error {
         Some(e) => Err(anyhow!(e)),
         None => Ok(r.message),
     }
 }
 
-/// Sends a request and prints what the daemon said.
-fn say(req: Request) -> Result<i32> {
-    if let Some(m) = send(&req)? {
+/// Sends a request (starting the daemon only if unreachable) and prints what it said.
+fn say_ensuring(req: Request) -> Result<i32> {
+    if let Some(m) = send_ensuring(&req)? {
         if !m.is_empty() {
             println!("{m}");
         }
     }
     Ok(0)
+}
+
+fn snapshot_ensuring() -> Result<Snapshot> {
+    request_ensuring(&Request::Snapshot)?
+        .snapshot
+        .map(|s| *s)
+        .ok_or_else(|| anyhow!("the daemon did not answer"))
 }
 
 /// Resolves `dir`, `"latest"`, or `None` to a meeting folder.
@@ -563,8 +590,7 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the icon.
     let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(args, "--center"));
-    ensure_daemon()?;
-    send(&if toggle {
+    send_ensuring(&if toggle {
         Request::Toggle { anchor }
     } else {
         Request::Show { anchor }
@@ -613,14 +639,21 @@ fn region() -> Result<Option<String>> {
     Ok((!g.is_empty()).then_some(g))
 }
 
-fn start(w: What) -> Result<i32> {
-    ensure_daemon()?;
+fn start_known(w: What, known_snap: Option<&Snapshot>) -> Result<i32> {
     let geometry = match w {
         What::Meeting => None,
         // The daemon says screen capture is not on this platform yet.
         What::Screen if !LINUX => None,
         What::Screen => {
-            if snapshot().is_some_and(|s| s.screen.is_some()) {
+            let owned_snap;
+            let s = match known_snap {
+                Some(s) => s,
+                None => {
+                    owned_snap = snapshot_ensuring()?;
+                    &owned_snap
+                }
+            };
+            if s.screen.is_some() {
                 println!("already recording the screen");
                 return Ok(0);
             }
@@ -639,20 +672,23 @@ fn start(w: What) -> Result<i32> {
             }
         }
     };
-    say(Request::Start { what: w, geometry })
+    say_ensuring(Request::Start { what: w, geometry })
+}
+
+fn start(w: What) -> Result<i32> {
+    start_known(w, None)
 }
 
 fn toggle_recording(w: What) -> Result<i32> {
-    ensure_daemon()?;
-    let s = snapshot().ok_or_else(|| anyhow!("the daemon did not answer"))?;
+    let s = snapshot_ensuring()?;
     let on = match w {
         What::Meeting => s.meeting.is_some(),
         What::Screen => s.screen.is_some(),
     };
     if on {
-        say(Request::Stop { what: Some(w) })
+        say_ensuring(Request::Stop { what: Some(w) })
     } else {
-        start(w)
+        start_known(w, Some(&s))
     }
 }
 

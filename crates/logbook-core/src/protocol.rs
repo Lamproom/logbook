@@ -240,10 +240,7 @@ pub struct BarLine {
     pub actions: Vec<BarAction>,
 }
 
-/// Sends one request and reads one reply, waiting at most `timeout`.
-pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
-    let path = crate::paths::socket_path();
-    let mut s = crate::transport::connect_to(&path, Some(timeout))?;
+fn exchange(mut s: crate::transport::Stream, req: &Request) -> Result<Reply> {
     let mut line = serde_json::to_string(req)?;
     line.push('\n');
     s.write_all(line.as_bytes())?;
@@ -253,9 +250,23 @@ pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
     serde_json::from_str(&out).map_err(|e| anyhow!("bad reply from daemon: {e}"))
 }
 
+/// Sends one request and reads one reply, waiting at most `timeout`.
+pub fn request_within(req: &Request, timeout: Duration) -> Result<Reply> {
+    let s = crate::transport::connect_timeout(Some(timeout))?;
+    exchange(s, req)
+}
+
+/// Sends one request if the daemon is reachable, waiting at most `timeout`.
+/// Returns `Ok(None)` when connecting fails (before sending anything).
+pub fn request_if_running(req: &Request, timeout: Duration) -> Result<Option<Reply>> {
+    let Some(s) = crate::transport::connect_if_running(Some(timeout))? else {
+        return Ok(None);
+    };
+    exchange(s, req).map(Some)
+}
+
 /// Sends one request and reads one reply.
 pub fn request(req: &Request) -> Result<Reply> {
-    crate::transport::connect()?;
     request_within(req, Duration::from_secs(15))
 }
 

@@ -3,7 +3,7 @@
 //! the widget's CSS `color` (`.meter.stop` in bar-anchor's look).
 
 use gtk::prelude::*;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::rc::Rc;
 
@@ -13,6 +13,7 @@ const BARS: usize = 18;
 pub struct Meter {
     pub area: gtk::DrawingArea,
     levels: Rc<RefCell<VecDeque<f64>>>,
+    has_signal: Rc<Cell<bool>>,
 }
 
 impl Meter {
@@ -46,10 +47,15 @@ impl Meter {
                 let _ = cr.fill();
             }
         });
-        Meter { area, levels }
+        Meter {
+            area,
+            levels,
+            has_signal: Rc::new(Cell::new(false)),
+        }
     }
 
     pub fn push(&self, v: f64) {
+        self.has_signal.set(true);
         let mut l = self.levels.borrow_mut();
         l.pop_front();
         l.push_back(v);
@@ -58,6 +64,9 @@ impl Meter {
     }
 
     pub fn clear(&self) {
+        if !self.has_signal.replace(false) {
+            return;
+        }
         let mut l = self.levels.borrow_mut();
         l.iter_mut().for_each(|x| *x = 0.0);
         drop(l);

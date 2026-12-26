@@ -1106,3 +1106,74 @@ EOF
         1
     );
 }
+
+#[test]
+fn cli_makes_no_throwaway_socket_connections() {
+    let r = Rig::new("");
+    let run_dir = r.root.join("run");
+    std::fs::set_permissions(&run_dir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let sock = run_dir.join("logbook.sock");
+    let listener = UnixListener::bind(&sock).unwrap();
+    std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let accepted = Arc::new(AtomicU32::new(0));
+    let done = Arc::new(AtomicBool::new(false));
+    let acc = accepted.clone();
+    let stop = done.clone();
+    listener.set_nonblocking(true).unwrap();
+    let srv = std::thread::spawn(move || {
+        while !stop.load(Ordering::Acquire) {
+            match listener.accept() {
+                Ok((mut s, _)) => {
+                    acc.fetch_add(1, Ordering::AcqRel);
+                    let _ = s.set_nonblocking(false);
+                    let _ = s.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut line = String::new();
+                    if BufReader::new(s.try_clone().unwrap())
+                        .read_line(&mut line)
+                        .is_ok_and(|n| n > 0)
+                    {
+                        let reply = if line.contains("\"snapshot\"") {
+                            json!({"ok": true, "snapshot": {
+                                "version": "0.0.0", "now": 0.0, "lamp": "off",
+                                "meeting": null, "screen": null, "saving": [],
+                                "dictation": "stopped", "mic": [], "mic_known": true,
+                                "jobs": [], "recordings": [], "dnd_held": false,
+                                "config_error": null, "problem": null
+                            }})
+                        } else {
+                            json!({"ok": true, "message": "ok"})
+                        };
+                        let _ = s.write_all(format!("{reply}\n").as_bytes());
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    for (args, want) in [
+        (&["mark", "hi"][..], 1),
+        (&["stop"][..], 1),
+        (&["toggle", "meeting"][..], 2),
+    ] {
+        accepted.store(0, Ordering::Release);
+        let out = r.command(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            accepted.load(Ordering::Acquire),
+            want,
+            "unexpected connect count for {args:?}"
+        );
+    }
+
+    done.store(true, Ordering::Release);
+    let _ = srv.join();
+}

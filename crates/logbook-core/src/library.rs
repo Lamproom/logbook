@@ -5,6 +5,7 @@
 
 use crate::model::{BriefState, Kind, Recording, Transcript};
 use serde::{Deserialize, Deserializer, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 pub const MARKS: &str = "marks.json";
@@ -591,16 +592,62 @@ pub fn transcript(dir: &Path) -> Option<PathBuf> {
 
 /// A meeting folder, or `None` when it is not one.
 pub fn meeting(dir: &Path) -> Option<Recording> {
+    let (rec, _) = probe_meeting(dir)?;
+    Some(rec)
+}
+
+const SIDECARS: [&str; 6] = [MARKS, META, BRIEF, BRIEF_JSON, TRANSCRIPT, OLD_TRANSCRIPT];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FileStamp {
+    len: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: (i64, i64),
+}
+
+fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
+    FileStamp {
+        len: meta.len(),
+        modified: meta.modified().ok(),
+        #[cfg(unix)]
+        ino: {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        },
+        #[cfg(unix)]
+        ctime: {
+            use std::os::unix::fs::MetadataExt;
+            (meta.ctime(), meta.ctime_nsec())
+        },
+    }
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    std::fs::metadata(path).ok().map(|m| stamp_of(&m))
+}
+
+fn sidecar_stamps(dir: &Path) -> [Option<FileStamp>; SIDECARS.len()] {
+    std::array::from_fn(|i| file_stamp(&dir.join(SIDECARS[i])))
+}
+
+fn probe_meeting(dir: &Path) -> Option<(Recording, Vec<(PathBuf, FileStamp)>)> {
     let name = dir.file_name()?.to_str()?;
     let started = crate::time::unix(crate::time::parse_meeting_name(name)?);
     let files = chunks(dir);
     let mut length = 0.0;
     let mut bytes = 0;
+    let mut chunk_stamps = Vec::with_capacity(files.len());
     for c in &files {
         if let Some(w) = crate::media::read_wav(c) {
             length += w.secs();
         }
-        bytes += std::fs::metadata(c).map(|m| m.len()).unwrap_or(0);
+        if let Some(st) = file_stamp(c) {
+            bytes += st.len;
+            chunk_stamps.push((c.clone(), st));
+        }
     }
     let marks = read_marks(dir);
     let noted_marks = marks.iter().filter(|m| m.is_noted()).count() as u32;
@@ -613,7 +660,7 @@ pub fn meeting(dir: &Path) -> Option<Recording> {
             .filter(|s| !s.trim().is_empty())
             .or_else(|| m.calendar.map(|c| c.title).filter(|s| !s.trim().is_empty()))
     });
-    Some(Recording {
+    let rec = Recording {
         kind: Kind::Meeting,
         path: dir.display().to_string(),
         title,
@@ -640,14 +687,14 @@ pub fn meeting(dir: &Path) -> Option<Recording> {
             .unwrap_or(0),
         sync_note_target: brief_json.and_then(|b| b.sync_note).map(|s| s.path),
         bytes,
-    })
+    };
+    Some((rec, chunk_stamps))
 }
 
-/// A screen capture file, or `None` when it is not one.
-pub fn screen(path: &Path) -> Option<Recording> {
+fn screen_with_stamp(path: &Path, stamp: Option<FileStamp>) -> Option<Recording> {
     let name = path.file_name()?.to_str()?;
     let started = crate::time::unix(crate::time::parse_screen_name(name)?);
-    let bytes = std::fs::metadata(path).ok()?.len();
+    let bytes = stamp.or_else(|| file_stamp(path))?.len;
     Some(Recording {
         kind: Kind::Screen,
         path: path.display().to_string(),
@@ -658,49 +705,171 @@ pub fn screen(path: &Path) -> Option<Recording> {
     })
 }
 
+/// A screen capture file, or `None` when it is not one.
+pub fn screen(path: &Path) -> Option<Recording> {
+    screen_with_stamp(path, None)
+}
+
+struct MeetingCache {
+    dir_stamp: FileStamp,
+    chunks: Vec<(PathBuf, FileStamp)>,
+    sidecars: [Option<FileStamp>; SIDECARS.len()],
+    rec: Option<Recording>,
+}
+
+struct ScreenCache {
+    stamp: FileStamp,
+    rec: Option<Recording>,
+}
+
+/// Lazy metadata cache for [`ScanCache::scan`], avoiding WAV/MP4/JSON reads
+/// for recordings whose directory, chunk, and sidecar metadata have not changed.
+#[derive(Default)]
+pub struct ScanCache {
+    meetings: HashMap<PathBuf, MeetingCache>,
+    screens: HashMap<PathBuf, ScreenCache>,
+    #[cfg(test)]
+    probes: usize,
+}
+
+impl ScanCache {
+    fn scan_meeting(&mut self, dir: &Path) -> Option<Recording> {
+        let dir_stamp = file_stamp(dir);
+        let sidecars = sidecar_stamps(dir);
+        if let (Some(ds), Some(cached)) = (dir_stamp, self.meetings.get(dir)) {
+            if cached.dir_stamp == ds
+                && cached.sidecars == sidecars
+                && cached
+                    .chunks
+                    .iter()
+                    .all(|(p, st)| file_stamp(p) == Some(*st))
+            {
+                return cached.rec.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
+        let probed = probe_meeting(dir);
+        let (rec, chunks) = match probed {
+            Some((r, c)) => ((r.chunks > 0).then_some(r), c),
+            None => (None, vec![]),
+        };
+        if let Some(ds) = dir_stamp {
+            self.meetings.insert(
+                dir.to_path_buf(),
+                MeetingCache {
+                    dir_stamp: ds,
+                    chunks,
+                    sidecars,
+                    rec: rec.clone(),
+                },
+            );
+        }
+        rec
+    }
+
+    fn scan_screen(&mut self, path: &Path) -> Option<Recording> {
+        let stamp = file_stamp(path)?;
+        if let Some(cached) = self.screens.get(path) {
+            if cached.stamp == stamp {
+                return cached.rec.clone();
+            }
+        }
+        #[cfg(test)]
+        {
+            self.probes += 1;
+        }
+        let rec = screen_with_stamp(path, Some(stamp));
+        self.screens.insert(
+            path.to_path_buf(),
+            ScreenCache {
+                stamp,
+                rec: rec.clone(),
+            },
+        );
+        rec
+    }
+
+    /// Every recording under the two folders, newest first, at most `limit`.
+    /// `skip` names what is being recorded right now.
+    pub fn scan(
+        &mut self,
+        meetings: &Path,
+        screens: &Path,
+        limit: usize,
+        skip: &[&str],
+    ) -> Vec<Recording> {
+        if limit == 0 {
+            self.meetings.clear();
+            self.screens.clear();
+            return vec![];
+        }
+        let mut candidates: Vec<(f64, Kind, PathBuf)> = vec![];
+        // Only names that are recordings' count toward the limit: `screen.dir`
+        // is usually `~/Videos`, full of other files.
+        let mut collect =
+            |dir: &Path, want_dir: bool, kind: Kind, parse: fn(&str) -> Option<f64>| {
+                let Ok(rd) = std::fs::read_dir(dir) else {
+                    return;
+                };
+                for e in rd.flatten() {
+                    let name = e.file_name();
+                    let Some(started) = name.to_str().and_then(parse) else {
+                        continue;
+                    };
+                    let path = e.path();
+                    // Through symlinks: a recording may be linked in.
+                    if path.is_dir() != want_dir {
+                        continue;
+                    }
+                    if skip.contains(&path.to_string_lossy().as_ref()) {
+                        continue;
+                    }
+                    candidates.push((started, kind, path));
+                }
+            };
+        collect(meetings, true, Kind::Meeting, |n| {
+            crate::time::parse_meeting_name(n).map(crate::time::unix)
+        });
+        collect(screens, false, Kind::Screen, |n| {
+            crate::time::parse_screen_name(n).map(crate::time::unix)
+        });
+        // Names carry the start time, so merge and sort before probing files.
+        candidates.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| b.2.cmp(&a.2)));
+
+        let mut out = Vec::with_capacity(limit.min(candidates.len()));
+        let mut seen_meetings = HashSet::new();
+        let mut seen_screens = HashSet::new();
+        for (_, kind, path) in candidates {
+            if out.len() >= limit {
+                break;
+            }
+            let rec = match kind {
+                Kind::Meeting => {
+                    seen_meetings.insert(path.clone());
+                    self.scan_meeting(&path)
+                }
+                Kind::Screen => {
+                    seen_screens.insert(path.clone());
+                    self.scan_screen(&path)
+                }
+            };
+            if let Some(r) = rec {
+                out.push(r);
+            }
+        }
+        self.meetings.retain(|k, _| seen_meetings.contains(k));
+        self.screens.retain(|k, _| seen_screens.contains(k));
+        out
+    }
+}
+
 /// Every recording under the two folders, newest first, at most `limit`.
 /// `skip` names what is being recorded right now.
 pub fn scan(meetings: &Path, screens: &Path, limit: usize, skip: &[&str]) -> Vec<Recording> {
-    let mut out = vec![];
-    // Only names that are recordings' count toward the limit: `screen.dir`
-    // is usually `~/Videos`, full of other files.
-    let names = |dir: &Path, want_dir: bool, ours: fn(&str) -> bool| -> Vec<PathBuf> {
-        let Ok(rd) = std::fs::read_dir(dir) else {
-            return vec![];
-        };
-        let mut v: Vec<PathBuf> = rd
-            .flatten()
-            .filter(|e| e.file_name().to_str().is_some_and(ours))
-            .map(|e| e.path())
-            // Through symlinks: a recording may be linked in.
-            .filter(|p| p.is_dir() == want_dir)
-            .filter(|p| !skip.contains(&p.to_string_lossy().as_ref()))
-            .collect();
-        // The names sort by time, so only the newest need reading.
-        v.sort();
-        v.reverse();
-        v.truncate(limit);
-        v
-    };
-    let m = names(meetings, true, |n| {
-        crate::time::parse_meeting_name(n).is_some()
-    });
-    let s = names(screens, false, |n| {
-        crate::time::parse_screen_name(n).is_some()
-    });
-    for d in m {
-        if let Some(r) = meeting(&d).filter(|r| r.chunks > 0) {
-            out.push(r);
-        }
-    }
-    for f in s {
-        if let Some(r) = screen(&f) {
-            out.push(r);
-        }
-    }
-    out.sort_by(|a, b| b.started.total_cmp(&a.started));
-    out.truncate(limit);
-    out
+    ScanCache::default().scan(meetings, screens, limit, skip)
 }
 
 #[cfg(test)]
@@ -823,5 +992,71 @@ mod tests {
         assert!(glob_match("*cutover*", "Athena Cutover Sync"));
         assert!(glob_match("stand?p", "Standup"));
         assert!(!glob_match("*roadmap*", "Athena Cutover Sync"));
+    }
+
+    #[test]
+    fn scan_cache_skips_unchanged_and_older_entries_and_invalidates_on_change() {
+        let root = dir("scan-cache");
+        let meetings = root.join("meetings");
+        let screens = root.join("videos");
+        let m_new = meetings.join("2026-11-12_10-00-00");
+        let m_mid = meetings.join("2026-11-11_10-00-00");
+        let m_old = meetings.join("2026-11-10_10-00-00");
+        let s_old = screens.join("recording-20261109-090000.mp4");
+        for d in [&m_new, &m_mid, &m_old, &screens] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        std::fs::write(m_new.join("chunk-001-100000.wav"), wav(2)).unwrap();
+        std::fs::write(m_mid.join("chunk-001-100000.wav"), wav(3)).unwrap();
+        std::fs::write(m_old.join("chunk-001-100000.wav"), wav(4)).unwrap();
+        std::fs::write(&s_old, b"old-mp4").unwrap();
+
+        let mut cache = ScanCache::default();
+        let first = cache.scan(&meetings, &screens, 2, &[]);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first[0].path, m_new.display().to_string());
+        assert_eq!(first[1].path, m_mid.display().to_string());
+        // Filename-first limiting only probes the 2 newest meetings, not m_old or s_old.
+        assert_eq!(cache.probes, 2);
+
+        // Unchanged second scan reuses cached entries without re-probing.
+        let second = cache.scan(&meetings, &screens, 2, &[]);
+        assert_eq!(second, first);
+        assert_eq!(cache.probes, 2);
+
+        // Atomic metadata update invalidates only the touched meeting.
+        write_meta(
+            &m_new,
+            &MeetingMeta {
+                title: Some("Design Review".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let third = cache.scan(&meetings, &screens, 2, &[]);
+        assert_eq!(third[0].title.as_deref(), Some("Design Review"));
+        assert_eq!(cache.probes, 3);
+
+        // In-place chunk growth invalidates the meeting even if dir entry list is unchanged.
+        std::fs::write(m_mid.join("chunk-001-100000.wav"), wav(5)).unwrap();
+        let fourth = cache.scan(&meetings, &screens, 2, &[]);
+        assert_eq!(fourth[1].length, 5.0);
+        assert_eq!(cache.probes, 4);
+
+        // Expanding limit probes older entries, then caches screen captures too.
+        let all = cache.scan(&meetings, &screens, 10, &[]);
+        assert_eq!(all.len(), 4);
+        assert_eq!(cache.probes, 6);
+        let all_again = cache.scan(&meetings, &screens, 10, &[]);
+        assert_eq!(all_again, all);
+        assert_eq!(cache.probes, 6);
+
+        // Modifying a screen capture invalidates only that file.
+        std::fs::write(&s_old, b"updated-mp4-bytes").unwrap();
+        let after_screen = cache.scan(&meetings, &screens, 10, &[]);
+        assert_eq!(after_screen[3].bytes, b"updated-mp4-bytes".len() as u64);
+        assert_eq!(cache.probes, 7);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

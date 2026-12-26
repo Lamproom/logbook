@@ -177,12 +177,13 @@ fn classify(fd: i32, dir_wd: i32, up_wd: i32, next: &str, seen: &mut Seen) -> bo
 /// or the folder appearing or going. The `.lock` that every `voxtype
 /// history` command takes, Logbook's own reads included, is not a change.
 /// A burst of events (a rewrite is several) sends once, after it settles.
-pub fn watch_history(send: impl Fn()) {
+pub fn watch_history(set_active: impl Fn(bool), send: impl Fn()) {
     let dir = logbook_core::paths::voxtype_history_dir();
     let mut first = true;
     loop {
         let ino = Fd(unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) });
         if ino.0 < 0 {
+            set_active(false);
             log!("inotify: {}", std::io::Error::last_os_error());
             std::thread::sleep(Duration::from_secs(30));
             continue;
@@ -227,8 +228,10 @@ pub fn watch_history(send: impl Fn()) {
         if up_wd < 0 && dir_wd < 0 {
             // Nothing on the way exists, not even the data folder; the
             // drawer opening still asks voxtype.
+            set_active(false);
             return;
         }
+        set_active(dir_wd >= 0 || (!dir.is_dir() && up_wd >= 0));
         // Whatever happened while the watches were down.
         if !first {
             send();

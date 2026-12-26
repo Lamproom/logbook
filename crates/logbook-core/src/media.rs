@@ -139,65 +139,117 @@ pub fn slice_wav(src: &Path, from: f64, to: f64, dst: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The loudness of the last `secs` of a 16-bit WAV as 0 to 1 (RMS against
-/// full scale, on a gentle curve so speech fills the meter).
-pub fn tail_level(path: &Path, secs: f64) -> Option<f64> {
+/// Cached WAV header metadata for repeated tail loudness reads on a growing file.
+#[derive(Debug, Clone)]
+pub struct WavCache {
+    path: std::path::PathBuf,
+    wav: Wav,
+    last_len: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+fn read_tail_bytes(path: &Path, cache: &mut Option<WavCache>, window_secs: f64) -> Option<Vec<u8>> {
     let mut f = std::fs::File::open(path).ok()?;
-    let len = f.metadata().ok()?.len();
-    let mut head = vec![0u8; 4096.min(len as usize)];
-    f.read_exact(&mut head).ok()?;
-    let w = parse_wav(&head, len)?;
+    let meta = f.metadata().ok()?;
+    let len = meta.len();
+    #[cfg(unix)]
+    let ino = {
+        use std::os::unix::fs::MetadataExt;
+        meta.ino()
+    };
+    let cached_wav = cache.as_ref().and_then(|c| {
+        if c.path != path || len < c.last_len || len < c.wav.data_at {
+            return None;
+        }
+        #[cfg(unix)]
+        if c.ino != ino {
+            return None;
+        }
+        if c.wav.sized && len != c.last_len {
+            return None;
+        }
+        let on_disk = len.saturating_sub(c.wav.data_at);
+        let raw_len = if c.wav.sized {
+            c.wav.data_len.min(on_disk)
+        } else {
+            on_disk
+        };
+        let block = c.wav.block().max(1);
+        Some(Wav {
+            data_len: raw_len - raw_len % block,
+            ..c.wav
+        })
+    });
+    let w = match cached_wav {
+        Some(w) => {
+            if let Some(c) = cache.as_mut() {
+                c.last_len = len;
+            }
+            w
+        }
+        None => {
+            let mut head = vec![0u8; 4096.min(len as usize)];
+            f.read_exact(&mut head).ok()?;
+            let w = parse_wav(&head, len)?;
+            *cache = Some(WavCache {
+                path: path.to_path_buf(),
+                wav: w,
+                last_len: len,
+                #[cfg(unix)]
+                ino,
+            });
+            w
+        }
+    };
     if w.bits != 16 {
         return None;
     }
-    let want = ((secs * w.bytes_per_sec() as f64) as u64).min(w.data_len);
+    let want = ((window_secs * w.bytes_per_sec() as f64) as u64).min(w.data_len);
     let want = want - want % 2;
     if want == 0 {
-        return Some(0.0);
+        return Some(vec![]);
     }
     f.seek(SeekFrom::Start(w.data_at + w.data_len - want))
         .ok()?;
     let mut buf = vec![0u8; want as usize];
     f.read_exact(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// The loudness of the last `secs` of a 16-bit WAV as 0 to 1, reusing a
+/// cached header while the same file grows.
+pub fn tail_level_cached(path: &Path, cache: &mut Option<WavCache>, secs: f64) -> Option<f64> {
+    let buf = read_tail_bytes(path, cache, secs)?;
+    if buf.is_empty() {
+        return Some(0.0);
+    }
     Some(level(&buf))
 }
 
+/// The loudness of the last `secs` of a 16-bit WAV as 0 to 1 (RMS against
+/// full scale, on a gentle curve so speech fills the meter).
+pub fn tail_level(path: &Path, secs: f64) -> Option<f64> {
+    tail_level_cached(path, &mut None, secs)
+}
+
 /// Multi-bar loudness envelope over the last `window_secs` of a 16-bit WAV,
-/// split into `bars` equal buckets (0..1 each). Empty when unreadable.
-pub fn tail_levels(path: &Path, bars: usize, window_secs: f64) -> Vec<f64> {
+/// split into `bars` equal buckets (0..1 each), reusing a cached header while
+/// the same file grows. Empty when unreadable.
+pub fn tail_levels_cached(
+    path: &Path,
+    cache: &mut Option<WavCache>,
+    bars: usize,
+    window_secs: f64,
+) -> Vec<f64> {
     if bars == 0 {
         return vec![];
     }
-    let Ok(mut f) = std::fs::File::open(path) else {
+    let Some(buf) = read_tail_bytes(path, cache, window_secs) else {
         return vec![];
     };
-    let Ok(meta) = f.metadata() else {
-        return vec![];
-    };
-    let len = meta.len();
-    let mut head = vec![0u8; 4096.min(len as usize)];
-    if f.read_exact(&mut head).is_err() {
-        return vec![];
-    }
-    let Some(w) = parse_wav(&head, len) else {
-        return vec![];
-    };
-    if w.bits != 16 {
-        return vec![];
-    }
-    let want = ((window_secs * w.bytes_per_sec() as f64) as u64).min(w.data_len);
-    let want = want - want % 2;
-    if want == 0 {
+    if buf.is_empty() {
         return vec![0.0; bars];
-    }
-    if f.seek(SeekFrom::Start(w.data_at + w.data_len - want))
-        .is_err()
-    {
-        return vec![];
-    }
-    let mut buf = vec![0u8; want as usize];
-    if f.read_exact(&mut buf).is_err() {
-        return vec![];
     }
     let samples = buf.len() / 2;
     let bucket_samples = (samples / bars).max(1);
@@ -212,6 +264,12 @@ pub fn tail_levels(path: &Path, bars: usize, window_secs: f64) -> Vec<f64> {
             level(&buf[a..b])
         })
         .collect()
+}
+
+/// Multi-bar loudness envelope over the last `window_secs` of a 16-bit WAV,
+/// split into `bars` equal buckets (0..1 each). Empty when unreadable.
+pub fn tail_levels(path: &Path, bars: usize, window_secs: f64) -> Vec<f64> {
+    tail_levels_cached(path, &mut None, bars, window_secs)
 }
 
 /// RMS of little-endian 16-bit samples, on a curve.
@@ -235,9 +293,8 @@ pub fn level(pcm: &[u8]) -> f64 {
     ((db + 60.0) / 54.0).clamp(0.0, 1.0)
 }
 
-/// The length of an MP4 from its `moov/mvhd` box.
-pub fn parse_mp4(data: &[u8]) -> Option<f64> {
-    let mvhd = find_box(data, &[b"moov", b"mvhd"])?;
+/// Parses timescale and duration from an `mvhd` box body.
+fn parse_mvhd(mvhd: &[u8]) -> Option<f64> {
     let version = *mvhd.first()?;
     let (scale, duration) = if version == 1 {
         let s = u32::from_be_bytes(mvhd.get(20..24)?.try_into().ok()?);
@@ -249,6 +306,11 @@ pub fn parse_mp4(data: &[u8]) -> Option<f64> {
         (s, d)
     };
     (scale > 0).then_some(duration as f64 / scale as f64)
+}
+
+/// The length of an MP4 from its `moov/mvhd` box.
+pub fn parse_mp4(data: &[u8]) -> Option<f64> {
+    parse_mvhd(find_box(data, &[b"moov", b"mvhd"])?)
 }
 
 /// The body of the box at `path`, searching only the top level of each.
@@ -283,41 +345,61 @@ fn find_box<'a>(mut data: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
     Some(data)
 }
 
-/// Reads an MP4's length without loading the media: the `moov` box sits at
-/// the start or the end, and only top-level headers are read until then.
+/// Finds the body byte range `(start, end)` of `want` within `[range_start, range_end)`.
+fn find_box_in_file(
+    f: &mut std::fs::File,
+    range_start: u64,
+    range_end: u64,
+    want: &[u8; 4],
+) -> Option<(u64, u64)> {
+    let mut at = range_start;
+    let mut h = [0u8; 16];
+    while at
+        .checked_add(8)
+        .is_some_and(|head_end| head_end <= range_end)
+    {
+        let avail = (range_end - at).min(16) as usize;
+        f.seek(SeekFrom::Start(at)).ok()?;
+        f.read_exact(&mut h[..avail]).ok()?;
+        let size32 = u32::from_be_bytes(h[0..4].try_into().ok()?) as u64;
+        let (head, size) = match size32 {
+            1 => {
+                if avail < 16 {
+                    return None;
+                }
+                (16u64, u64::from_be_bytes(h[8..16].try_into().ok()?))
+            }
+            0 => (8u64, range_end - at),
+            s => (8u64, s),
+        };
+        if size < head {
+            return None;
+        }
+        // Corrupt or hostile: a size past the parent box leaves nothing to read.
+        let box_end = at.checked_add(size)?;
+        if box_end > range_end {
+            return None;
+        }
+        if &h[4..8] == want {
+            return Some((at + head, box_end));
+        }
+        at = box_end;
+    }
+    None
+}
+
+/// Reads an MP4's length without loading the media or the full `moov` box:
+/// seeks directly to `moov/mvhd` and reads only its header fields.
 pub fn read_mp4(path: &Path) -> Option<f64> {
     let mut f = std::fs::File::open(path).ok()?;
     let len = f.metadata().ok()?.len();
-    let mut at = 0u64;
-    while at + 8 <= len {
-        f.seek(SeekFrom::Start(at)).ok()?;
-        let mut h = [0u8; 16];
-        let n = f.read(&mut h).ok()?;
-        if n < 8 {
-            return None;
-        }
-        let size32 = u32::from_be_bytes(h[0..4].try_into().ok()?) as u64;
-        let size = match size32 {
-            1 if n >= 16 => u64::from_be_bytes(h[8..16].try_into().ok()?),
-            0 => len - at,
-            s => s,
-        };
-        if size < 8 {
-            return None;
-        }
-        if &h[4..8] == b"moov" {
-            if size > 64 << 20 || size > len - at {
-                return None;
-            }
-            f.seek(SeekFrom::Start(at)).ok()?;
-            let mut buf = vec![0u8; size as usize];
-            f.read_exact(&mut buf).ok()?;
-            return parse_mp4(&buf);
-        }
-        // Corrupt or hostile: a size past the end leaves nothing to read.
-        at = at.checked_add(size)?;
-    }
-    None
+    let (moov_start, moov_end) = find_box_in_file(&mut f, 0, len, b"moov")?;
+    let (mvhd_start, mvhd_end) = find_box_in_file(&mut f, moov_start, moov_end, b"mvhd")?;
+    let mvhd_len = (mvhd_end - mvhd_start).min(32) as usize;
+    let mut buf = [0u8; 32];
+    f.seek(SeekFrom::Start(mvhd_start)).ok()?;
+    f.read_exact(&mut buf[..mvhd_len]).ok()?;
+    parse_mvhd(&buf[..mvhd_len])
 }
 
 #[cfg(test)]
@@ -461,6 +543,150 @@ mod tests {
         // A moov longer than the file.
         std::fs::write(&p, [&[0, 255, 0, 0][..], b"moov"].concat()).unwrap();
         assert_eq!(read_mp4(&p), None);
+        done(&p);
+    }
+
+    fn mvhd_body(version: u8, scale: u32, duration: u64) -> Vec<u8> {
+        let mut mvhd = vec![version, 0, 0, 0];
+        if version == 1 {
+            mvhd.extend([0u8; 16]);
+            mvhd.extend(scale.to_be_bytes());
+            mvhd.extend(duration.to_be_bytes());
+        } else {
+            mvhd.extend([0u8; 8]);
+            mvhd.extend(scale.to_be_bytes());
+            mvhd.extend((duration as u32).to_be_bytes());
+        }
+        mvhd.extend([0u8; 80]);
+        mvhd
+    }
+
+    fn ext_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let size = (body.len() + 16) as u64;
+        let mut b = vec![0, 0, 0, 1];
+        b.extend_from_slice(kind);
+        b.extend_from_slice(&size.to_be_bytes());
+        b.extend_from_slice(body);
+        b
+    }
+
+    fn std_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        let mut b = ((body.len() + 8) as u32).to_be_bytes().to_vec();
+        b.extend_from_slice(kind);
+        b.extend_from_slice(body);
+        b
+    }
+
+    #[test]
+    fn seeks_mvhd_with_extended_and_truncated_boxes() {
+        let p = tmp("seek.mp4");
+        // Extended-size moov and mvhd placed after a sibling trak and free box.
+        let mut moov_body = std_box(b"trak", &[0u8; 256]);
+        moov_body.extend(ext_box(b"mvhd", &mvhd_body(1, 90_000, 1_350_000)));
+        let mut data = std_box(b"ftyp", b"isom\0\0\x02\0");
+        data.extend(ext_box(b"free", &[0u8; 64]));
+        data.extend(ext_box(b"moov", &moov_body));
+        std::fs::write(&p, &data).unwrap();
+        assert_eq!(read_mp4(&p), Some(15.0));
+
+        // size32 == 0 for both moov and mvhd extends to the enclosing boundary.
+        let mut tail_moov = vec![0, 0, 0, 0];
+        tail_moov.extend_from_slice(b"moov");
+        tail_moov.extend_from_slice(&[0, 0, 0, 0]);
+        tail_moov.extend_from_slice(b"mvhd");
+        tail_moov.extend_from_slice(&mvhd_body(0, 1000, 42_500));
+        std::fs::write(&p, &tail_moov).unwrap();
+        assert_eq!(read_mp4(&p), Some(42.5));
+
+        // Truncated mvhd bodies and zero timescale return None.
+        for bad_mvhd in [
+            vec![0u8; 10],
+            vec![1u8; 28],
+            mvhd_body(0, 0, 1000),
+            mvhd_body(1, 0, 1000),
+        ] {
+            let b = std_box(b"moov", &std_box(b"mvhd", &bad_mvhd));
+            std::fs::write(&p, &b).unwrap();
+            assert_eq!(read_mp4(&p), None);
+        }
+
+        // Extended-size header with fewer than 16 bytes available.
+        let mut short_ext = std_box(b"moov", &[0, 0, 0, 1, b'm', b'v', b'h', b'd', 0, 0]);
+        std::fs::write(&p, &short_ext).unwrap();
+        assert_eq!(read_mp4(&p), None);
+
+        // Extended size smaller than 16-byte header.
+        short_ext = std_box(b"moov", &{
+            let mut x = vec![0, 0, 0, 1];
+            x.extend_from_slice(b"mvhd");
+            x.extend_from_slice(&12u64.to_be_bytes());
+            x
+        });
+        std::fs::write(&p, &short_ext).unwrap();
+        assert_eq!(read_mp4(&p), None);
+
+        // mvhd claiming more bytes than its enclosing moov box.
+        let mut bad_child = 200u32.to_be_bytes().to_vec();
+        bad_child.extend_from_slice(b"mvhd");
+        bad_child.extend_from_slice(&mvhd_body(0, 1000, 5000));
+        let mut wrapped = ((bad_child.len() - 40 + 8) as u32).to_be_bytes().to_vec();
+        wrapped.extend_from_slice(b"moov");
+        wrapped.extend_from_slice(&bad_child[..bad_child.len() - 40]);
+        std::fs::write(&p, &wrapped).unwrap();
+        assert_eq!(read_mp4(&p), None);
+
+        // Sparse file > 4 GiB: extended-size mdat is skipped via seek without reading.
+        #[cfg(unix)]
+        {
+            let ftyp = std_box(b"ftyp", b"isom\0\0\x02\0");
+            let mdat_size: u64 = (4u64 << 30) + 1024;
+            let moov_at = ftyp.len() as u64 + mdat_size;
+            let moov = std_box(b"moov", &std_box(b"mvhd", &mvhd_body(1, 1000, 99_500)));
+            let mut f = std::fs::File::create(&p).unwrap();
+            f.write_all(&ftyp).unwrap();
+            f.write_all(&[0, 0, 0, 1]).unwrap();
+            f.write_all(b"mdat").unwrap();
+            f.write_all(&mdat_size.to_be_bytes()).unwrap();
+            f.seek(SeekFrom::Start(moov_at)).unwrap();
+            f.write_all(&moov).unwrap();
+            drop(f);
+            assert_eq!(read_mp4(&p), Some(99.5));
+        }
+        done(&p);
+    }
+
+    #[test]
+    fn tail_level_cache_tracks_growing_and_replaced_wav() {
+        let p = tmp("grow.wav");
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&wav_header(16000, 1, 16, 0)).unwrap();
+        f.write_all(&vec![0u8; 3200]).unwrap();
+        drop(f);
+
+        let mut cache = None;
+        let quiet = tail_level_cached(&p, &mut cache, 0.1).unwrap();
+        assert_eq!(quiet, 0.0);
+        assert!(cache.is_some());
+
+        // Append loud audio without rewriting the header.
+        let loud: Vec<u8> = (0..1600)
+            .flat_map(|i| if i % 2 == 0 { 16000i16 } else { -16000 }.to_le_bytes())
+            .collect();
+        let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+        f.write_all(&loud).unwrap();
+        drop(f);
+        let lv = tail_level_cached(&p, &mut cache, 0.1).unwrap();
+        assert!(lv > 0.9, "expected loud tail, got {lv}");
+        let bars = tail_levels_cached(&p, &mut cache, 5, 0.25);
+        assert_eq!(bars.len(), 5);
+        assert!(bars[4] > 0.9);
+
+        // Truncate back to silence: cache must invalidate cleanly.
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&wav_header(16000, 1, 16, 0)).unwrap();
+        f.write_all(&vec![0u8; 1600]).unwrap();
+        drop(f);
+        assert_eq!(tail_level_cached(&p, &mut cache, 0.1), Some(0.0));
         done(&p);
     }
 }
