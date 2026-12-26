@@ -527,6 +527,7 @@ mod tests {
 
     #[test]
     fn generates_brief_preserves_transcript_and_appends_idempotently() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("logbook-brief-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join("2026-12-24_10-00-00");

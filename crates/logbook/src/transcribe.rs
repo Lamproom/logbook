@@ -369,6 +369,7 @@ mod tests {
 
     #[test]
     fn transcribes_v2_caches_segments_and_rerenders() {
+        let _env = crate::TEST_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let root = std::env::temp_dir().join(format!("logbook-tx-{}", std::process::id()));
         let dir = root.join("2026-11-11_10-02-00");
         std::fs::create_dir_all(&dir).unwrap();

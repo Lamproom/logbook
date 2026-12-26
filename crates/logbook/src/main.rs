@@ -32,6 +32,12 @@ mod voxwatch;
 #[cfg(windows)]
 mod winmic;
 
+/// Held by tests that point `LOGBOOK_CONFIG_DIR` and `LOGBOOK_RUNTIME_DIR` at
+/// their own folders: the environment is the whole process's, and cargo runs
+/// tests in parallel.
+#[cfg(all(test, target_os = "linux"))]
+pub(crate) static TEST_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     // `logbook list | head` should end quietly. The daemon keeps Rust's
