@@ -248,7 +248,7 @@ pub fn run(args: &[String]) -> Result<i32> {
                     ));
                 }
                 let (cfg, _) = Config::load();
-                let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(rest, "--center"));
+                let anchor = anchor(&cfg.bar.namespace, flag(rest, "--center"));
                 return say_ensuring(Request::PromptMark { anchor });
             }
             let kind = match opt_value(&kv, "--kind") {
@@ -581,6 +581,13 @@ fn ensure_daemon() -> Result<()> {
     Err(anyhow!("the daemon did not start; see {}", log.display()))
 }
 
+fn anchor(namespace: &str, center: bool) -> Option<bar_anchor::Anchor> {
+    let hint = logbook_core::waybar::load_layout()
+        .unwrap_or_default()
+        .hint();
+    bar_anchor::anchor(namespace, hint, center)
+}
+
 fn open(toggle: bool, args: &[String]) -> Result<i32> {
     if !LINUX {
         return Err(anyhow!(
@@ -589,7 +596,7 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     }
     let (cfg, _) = Config::load();
     // Ask the compositor first: the cursor is still on the icon.
-    let anchor = bar_anchor::hypr::anchor(&cfg.bar.namespace, flag(args, "--center"));
+    let anchor = anchor(&cfg.bar.namespace, flag(args, "--center"));
     send_ensuring(&if toggle {
         Request::Toggle { anchor }
     } else {
@@ -1331,13 +1338,17 @@ const NOT_YET: [(&str, &str); 5] = [
 
 /// The Linux desktop's parts: Hyprland, waybar and the drawer.
 fn linux_desktop() {
-    match bar_anchor::hypr::socket() {
-        Some(_) => check(
+    match bar_anchor::compositor() {
+        Some(name) => check(
             Some(true),
-            "Hyprland IPC",
-            "the drawer opens from the clicked icon",
+            "compositor IPC",
+            &format!("{name}: the drawer opens from the clicked icon"),
         ),
-        None => check(None, "Hyprland IPC", "not found; the drawer opens centered"),
+        None => check(
+            None,
+            "compositor IPC",
+            "not found; the drawer opens centered",
+        ),
     }
     match logbook_core::waybar::config_path() {
         Some(p) => {
