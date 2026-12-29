@@ -66,12 +66,12 @@ and three bar icons became one daemon and one lamp:
 - **Do not disturb while recording.** Meetings and screen captures turn
   swaync's do not disturb on (which also hides Tannoy's song title) and give
   it back after, unless it was already on.
-- **Your dictation, kept.** voxtype 1.3 keeps a history of every dictation,
-  failed and cancelled ones too. The drawer's Dictations tab lists it with
-  Copy and Type it again, and turns history on, pauses and resumes it.
-  voxtype stays the backend: Logbook asks `voxtype history` and never
-  touches its files.
-- **No polling.** PipeWire's registry, voxtype's state file and history
+- **Your dictation, kept.** Logbook keeps an append-only history of every
+  dictation, failed and cancelled ones too. The drawer's Dictations tab lists
+  it with Copy and Type it again, and turns history on, pauses and resumes it.
+  If you configure `voxtype` as the backend instead, Logbook asks
+  `voxtype history` and never touches its files.
+- **No polling.** PipeWire's registry, the dictation state file and history
   folder, your config (inotify) and the recorders report their own changes.
   The clock ticks once a second only while something records.
 - **Yours alone.** Meetings, captures and transcripts are written readable
@@ -84,7 +84,7 @@ and three bar icons became one daemon and one lamp:
 | dim mic | nothing is listening |
 | mic, with the app's name | another app has the mic open |
 | red with a running `00:41:12` | Logbook is recording a meeting or the screen |
-| red, `listening` | voxtype is taking dictation |
+| red, `listening` | Logbook is taking dictation |
 | amber, `saving` | a screen capture's loudness pass |
 | amber, `2/3` or `queued` | a transcript is being made, or waits behind a build |
 
@@ -103,10 +103,9 @@ any other app on the mic, the transcript being made (with a progress bar and
 what it's queued behind) and the three most recent recordings.
 **Recordings:** every meeting and capture with its length, Open, Copy and
 Transcribe. **Transcripts:** what's queued, what failed (with Retry) and
-every meeting's transcript. **Dictations:** what voxtype kept of your
-dictation, newest first, with Copy and Type it again (into the window you
-were in), Pause, and Search and correct, which opens voxtype's own history
-window. <kbd>1</kbd>-<kbd>4</kbd> and <kbd>Tab</kbd> switch tabs,
+every meeting's transcript. **Dictations:** your dictation history, newest
+first, with Copy and Type it again (into the window you were in), Pause, and
+Search and correct (when using the optional `voxtype` backend). <kbd>1</kbd>-<kbd>4</kbd> and <kbd>Tab</kbd> switch tabs,
 <kbd>r</kbd> records a meeting, <kbd>m</kbd> marks, <kbd>s</kbd> records the
 screen, <kbd>Esc</kbd> closes.
 
@@ -127,14 +126,14 @@ paru -Sy --pkgbuilds && paru -S lamproom-logbook-bin
 logbook setup --systemd
 ```
 
-Logbook is at 0.6 and runs on Linux with Wayland and PipeWire; Hyprland gets
+Logbook is at 0.8 and runs on Linux with Wayland and PipeWire; Hyprland gets
 the exact-icon anchoring. Grab a tarball from the
 [releases](https://github.com/Lamproom/logbook/releases) or build it:
 
 ```sh
 # Arch: the drawer's libraries, PipeWire's headers, and the recorders
 sudo pacman -S --needed gtk4 gtk4-layer-shell pipewire clang \
-  wf-recorder slurp ffmpeg wl-clipboard
+  whisper-cpp gpu-screen-recorder ffmpeg
 
 git clone https://github.com/Lamproom/logbook
 cd logbook
