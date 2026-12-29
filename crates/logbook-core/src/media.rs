@@ -89,6 +89,69 @@ pub fn read_wav(path: &Path) -> Option<Wav> {
     parse_wav(&head, len)
 }
 
+/// Returns `(duration_secs, peak_window_rms_0_to_1)` for a 16-bit PCM WAV
+/// file, taking the loudest ~200 ms window so brief quiet speech in a longer
+/// clip is not drowned out by silence.
+pub fn wav_stats(path: &Path) -> Option<(f64, f32)> {
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut head = vec![0u8; 4096.min(len as usize)];
+    f.read_exact(&mut head).ok()?;
+    let wav = parse_wav(&head, len)?;
+    let secs = wav.secs();
+    if wav.data_len == 0 || wav.bits != 16 {
+        return Some((secs, 0.0));
+    }
+    f.seek(SeekFrom::Start(wav.data_at)).ok()?;
+    let window_samples = ((wav.rate as u64 * wav.channels.max(1) as u64) / 5).max(1);
+    let mut remaining = wav.data_len.min(32 * 1024 * 1024);
+    let mut buf = vec![0u8; 16 * 1024];
+    let mut win_sum_sq = 0.0f64;
+    let mut win_count = 0u64;
+    let mut max_rms = 0.0f32;
+    let mut leftover: Option<u8> = None;
+    let mut push_sample = |pair: [u8; 2]| {
+        let s = i16::from_le_bytes(pair) as f64 / 32768.0;
+        win_sum_sq += s * s;
+        win_count += 1;
+        if win_count >= window_samples {
+            let rms = (win_sum_sq / win_count as f64).sqrt() as f32;
+            if rms > max_rms {
+                max_rms = rms;
+            }
+            win_sum_sq = 0.0;
+            win_count = 0;
+        }
+    };
+    while remaining > 0 {
+        let want = (remaining as usize).min(buf.len());
+        let n = f.read(&mut buf[..want]).ok()?;
+        if n == 0 {
+            break;
+        }
+        remaining -= n as u64;
+        let mut slice = &buf[..n];
+        if let Some(prev) = leftover.take() {
+            push_sample([prev, slice[0]]);
+            slice = &slice[1..];
+        }
+        let (pairs, rem) = slice.as_chunks::<2>();
+        for &pair in pairs {
+            push_sample(pair);
+        }
+        if let Some(&b) = rem.first() {
+            leftover = Some(b);
+        }
+    }
+    if win_count > 0 {
+        let rms = (win_sum_sq / win_count as f64).sqrt() as f32;
+        if rms > max_rms {
+            max_rms = rms;
+        }
+    }
+    Some((secs, max_rms))
+}
+
 /// A canonical 44-byte PCM header.
 pub fn wav_header(rate: u32, channels: u16, bits: u16, data_len: u32) -> Vec<u8> {
     let block = channels as u32 * (bits as u32 / 8);
@@ -386,6 +449,28 @@ fn find_box_in_file(
         at = box_end;
     }
     None
+}
+
+/// Converts a slurp/lineside region (`X,Y WxH`) into gpu-screen-recorder's
+/// `WxH+X+Y` format. Allows negative offsets for multi-monitor layouts and
+/// rejects zero dimensions or malformed input.
+pub fn slurp_to_gsr_region(geometry: &str) -> Option<String> {
+    let mut parts = geometry.split_whitespace();
+    let pos = parts.next()?;
+    let size = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let (x_str, y_str) = pos.split_once(',')?;
+    let (w_str, h_str) = size.split_once('x').or_else(|| size.split_once('X'))?;
+    let x: i32 = x_str.parse().ok()?;
+    let y: i32 = y_str.parse().ok()?;
+    let w: u32 = w_str.parse().ok()?;
+    let h: u32 = h_str.parse().ok()?;
+    if w == 0 || h == 0 {
+        return None;
+    }
+    Some(format!("{w}x{h}+{x}+{y}"))
 }
 
 /// Reads an MP4's length without loading the media or the full `moov` box:
@@ -688,5 +773,66 @@ mod tests {
         drop(f);
         assert_eq!(tail_level_cached(&p, &mut cache, 0.1), Some(0.0));
         done(&p);
+    }
+
+    #[test]
+    fn converts_slurp_geometry_to_gsr_region() {
+        assert_eq!(
+            slurp_to_gsr_region("10,20 300x200").as_deref(),
+            Some("300x200+10+20")
+        );
+        assert_eq!(
+            slurp_to_gsr_region("  0,0\t1920X1080  ").as_deref(),
+            Some("1920x1080+0+0")
+        );
+        assert_eq!(
+            slurp_to_gsr_region("-1920,0 1920x1080").as_deref(),
+            Some("1920x1080+-1920+0")
+        );
+        assert_eq!(slurp_to_gsr_region("10,20 0x200"), None);
+        assert_eq!(slurp_to_gsr_region("10,20 300x0"), None);
+        assert_eq!(slurp_to_gsr_region("10,20 300x-200"), None);
+        assert_eq!(slurp_to_gsr_region("10,20 300x200 extra"), None);
+        assert_eq!(slurp_to_gsr_region("10 300x200"), None);
+        assert_eq!(slurp_to_gsr_region(""), None);
+    }
+
+    #[test]
+    fn wav_stats_distinguishes_silence_from_signal() {
+        let p = std::env::temp_dir().join(format!("logbook-wstat-{}", std::process::id()));
+        let silent = vec![0u8; 16000];
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&wav_header(16000, 1, 16, silent.len() as u32))
+            .unwrap();
+        f.write_all(&silent).unwrap();
+        drop(f);
+        let (secs, rms) = wav_stats(&p).unwrap();
+        assert!((secs - 0.5).abs() < 0.01, "{secs}");
+        assert_eq!(rms, 0.0);
+
+        let loud: Vec<u8> = (0..8000)
+            .flat_map(|i| if i % 2 == 0 { 8000i16 } else { -8000 }.to_le_bytes())
+            .collect();
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&wav_header(16000, 1, 16, loud.len() as u32))
+            .unwrap();
+        f.write_all(&loud).unwrap();
+        drop(f);
+        let (secs, rms) = wav_stats(&p).unwrap();
+        assert!((secs - 0.5).abs() < 0.01, "{secs}");
+        assert!(rms > 0.2, "{rms}");
+
+        // 5 s of silence + 0.5 s of quiet speech (~-40 dBFS) passes peak-window RMS.
+        let mut quiet_clip = vec![0u8; 16000 * 2 * 5];
+        quiet_clip.extend((0..8000).flat_map(|_| 328i16.to_le_bytes()));
+        let mut f = std::fs::File::create(&p).unwrap();
+        f.write_all(&wav_header(16000, 1, 16, quiet_clip.len() as u32))
+            .unwrap();
+        f.write_all(&quiet_clip).unwrap();
+        drop(f);
+        let (secs, rms) = wav_stats(&p).unwrap();
+        assert!((secs - 5.5).abs() < 0.05, "{secs}");
+        assert!(rms > 0.005, "{rms}");
+        let _ = std::fs::remove_file(&p);
     }
 }

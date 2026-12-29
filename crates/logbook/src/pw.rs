@@ -11,7 +11,34 @@ use pw::types::ObjectType;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
+use std::sync::Mutex;
 use std::time::Duration;
+
+static DEFAULT_SINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Returns the default PipeWire audio sink name learned from the `default`
+/// metadata global, if any.
+pub fn default_sink() -> Option<String> {
+    DEFAULT_SINK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone()
+}
+
+fn store_default_sink(sink: Option<String>) {
+    *DEFAULT_SINK.lock().unwrap_or_else(|e| e.into_inner()) = sink;
+}
+
+/// Parses PipeWire's `default.audio.sink` JSON metadata value (`{"name":"..."}`).
+pub fn parse_default_sink_json(value: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(value).ok()?;
+    parsed
+        .get("name")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
 
 /// The parts of the graph that matter, sent whenever they change.
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -19,6 +46,7 @@ pub struct Graph {
     pub nodes: BTreeMap<u32, Node>,
     pub links: Vec<Link>,
     pub client_pids: HashMap<u32, u32>,
+    pub default_sink: Option<String>,
 }
 
 #[derive(Default)]
@@ -26,10 +54,14 @@ struct Live {
     nodes: BTreeMap<u32, Node>,
     links: BTreeMap<u32, Link>,
     clients: HashMap<u32, u32>,
+    default_sink: Option<String>,
     /// Bound capture streams and their info listeners, kept alive. The
     /// listener goes first: dropping it takes its hook off a list inside
     /// the proxy, which the node's drop frees.
     bound: HashMap<u32, (pw::node::NodeListener, pw::node::Node)>,
+    /// Bound `default` metadata global and its property listener. Listener
+    /// goes first for the same drop-order reason as `bound`.
+    metadata_bound: HashMap<u32, (pw::metadata::MetadataListener, pw::metadata::Metadata)>,
     synced: bool,
     last_published: Option<Graph>,
 }
@@ -91,6 +123,15 @@ impl Live {
         self.nodes.values().any(|n| n.client == Some(id))
     }
 
+    fn set_default_sink(&mut self, sink: Option<String>) -> bool {
+        if self.default_sink == sink {
+            return false;
+        }
+        self.default_sink = sink.clone();
+        store_default_sink(sink);
+        true
+    }
+
     fn remove(&mut self, id: u32) -> bool {
         let rm_node = self.nodes.remove(&id).is_some();
         let rm_link = self
@@ -99,8 +140,9 @@ impl Live {
             .is_some_and(|l| self.is_relevant_link(l));
         let rm_client =
             self.clients.remove(&id).is_some() && self.nodes.values().any(|n| n.client == Some(id));
+        let rm_meta = self.metadata_bound.remove(&id).is_some() && self.set_default_sink(None);
         self.bound.remove(&id);
-        rm_node || rm_link || rm_client
+        rm_node || rm_link || rm_client || rm_meta
     }
 
     fn graph(&self) -> Graph {
@@ -120,6 +162,7 @@ impl Live {
             nodes: self.nodes.clone(),
             links,
             client_pids,
+            default_sink: self.default_sink.clone(),
         }
     }
 
@@ -182,9 +225,13 @@ fn session(send: &Rc<dyn Fn(Option<Graph>)>) -> Result<(), pw::Error> {
             let Some((_, info_phase)) = pending_sync_cb.take() else {
                 return;
             };
-            // Wait one extra round-trip after binding initial capture nodes so
-            // their initial info events arrive before the first publish.
-            if !info_phase && !live_sync.borrow().bound.is_empty() {
+            // Wait one extra round-trip after binding initial capture nodes or
+            // default metadata so their initial info/property events arrive
+            // before the first publish.
+            if !info_phase && {
+                let l = live_sync.borrow();
+                !l.bound.is_empty() || !l.metadata_bound.is_empty()
+            } {
                 if let Some(core) = core_weak.upgrade() {
                     if let Ok(seq2) = core.sync(0) {
                         pending_sync_cb.set(Some((seq2, true)));
@@ -272,6 +319,46 @@ fn session(send: &Rc<dyn Fn(Option<Graph>)>) -> Result<(), pw::Error> {
                         }
                     }
                 }
+                ObjectType::Metadata => {
+                    if props.get("metadata.name") != Some("default") {
+                        return;
+                    }
+                    if let Some(reg) = reg_weak.upgrade() {
+                        if let Ok(proxy) = reg.bind::<pw::metadata::Metadata, _>(obj) {
+                            let live_weak = Rc::downgrade(&live_add);
+                            let publish = publish_add.clone();
+                            let listener = proxy
+                                .add_listener_local()
+                                .property(move |subject, key, _type_, value| {
+                                    // Subject 0 holds session defaults (`default.audio.sink`).
+                                    // Non-zero subjects belong to individual streams/nodes.
+                                    if subject != 0 {
+                                        return 0;
+                                    }
+                                    let Some(live) = live_weak.upgrade() else {
+                                        return 0;
+                                    };
+                                    let changed = match key {
+                                        None => live.borrow_mut().set_default_sink(None),
+                                        Some("default.audio.sink") => {
+                                            let sink = value.and_then(parse_default_sink_json);
+                                            live.borrow_mut().set_default_sink(sink)
+                                        }
+                                        _ => false,
+                                    };
+                                    if changed {
+                                        publish();
+                                    }
+                                    0
+                                })
+                                .register();
+                            live_add
+                                .borrow_mut()
+                                .metadata_bound
+                                .insert(obj.id, (listener, proxy));
+                        }
+                    }
+                }
                 _ => {}
             }
         })
@@ -289,6 +376,8 @@ fn session(send: &Rc<dyn Fn(Option<Graph>)>) -> Result<(), pw::Error> {
     }
 
     main_loop.run();
+    live.borrow_mut().bound.clear();
+    live.borrow_mut().metadata_bound.clear();
     Ok(())
 }
 
@@ -303,6 +392,7 @@ pub fn watch(send: impl Fn(Option<Graph>) + 'static) {
             Ok(()) => wait = Duration::from_secs(2),
             Err(e) => log!("pipewire: {e}"),
         }
+        store_default_sink(None);
         send(None);
         std::thread::sleep(wait);
         wait = (wait * 2).min(Duration::from_secs(30));
@@ -405,5 +495,33 @@ mod tests {
         let fourth = live.take_publish().expect("node removal publishes");
         assert!(!fourth.nodes.contains_key(&20));
         assert!(fourth.client_pids.is_empty());
+    }
+
+    #[test]
+    fn parses_default_sink_metadata_and_tracks_updates() {
+        assert_eq!(
+            parse_default_sink_json(
+                r#"{"name":"alsa_output.usb-Focusrite_Scarlett_Solo_4th_Gen.HiFi__Line1__sink"}"#
+            )
+            .as_deref(),
+            Some("alsa_output.usb-Focusrite_Scarlett_Solo_4th_Gen.HiFi__Line1__sink")
+        );
+        assert_eq!(parse_default_sink_json(r#"{"name":"  "}"#), None);
+        assert_eq!(parse_default_sink_json(r#"{"other":"x"}"#), None);
+        assert_eq!(parse_default_sink_json("not json"), None);
+
+        let mut live = Live {
+            synced: true,
+            ..Default::default()
+        };
+        assert!(live.set_default_sink(Some("sink-a".into())));
+        assert!(!live.set_default_sink(Some("sink-a".into())));
+        assert_eq!(default_sink().as_deref(), Some("sink-a"));
+        let g = live.take_publish().unwrap();
+        assert_eq!(g.default_sink.as_deref(), Some("sink-a"));
+        assert!(live.set_default_sink(None));
+        assert_eq!(default_sink(), None);
+        let g2 = live.take_publish().unwrap();
+        assert_eq!(g2.default_sink, None);
     }
 }

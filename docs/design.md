@@ -32,8 +32,9 @@ It replaces three scripts and three bar icons from my dot-files:
 
 - Editing audio or video. Logbook records, normalizes a capture's loudness,
   and hands files to whatever opens them.
-- Its own speech model. The transcriber is a command (`voxtype transcribe` by
-  default) that prints text for one WAV file.
+- Its own speech model. STT is pluggable under `[stt]` (`whisper-cli`, a custom
+  command, an OpenAI-compatible HTTP `/v1/audio/transcriptions` endpoint, or
+  `voxtype`).
 - X11 or compositors without wlr-layer-shell. The drawer then opens as a
   plain window; nothing else is tested there.
 
@@ -188,19 +189,29 @@ appends to sync notes without explicit opt-in (`followups --apply`,
 
 ### Screen
 
-The CLI asks for a region (the drawer closes first):
-[Lineside](https://github.com/Lamproom/lineside)'s `lineside pick` when it
-is on `PATH` (two clicks on a frozen screen, Space for a window, Tab for a
-monitor; exit 1 with nothing said is a cancel), else `slurp`. Both print
-`X,Y WxH`. Then the daemon
-runs `wf-recorder -y -g <region> --audio=<source> -f
-<screen.dir>/recording-YYYYmmdd-HHMMSS.mp4`. `screen.audio = "monitor"` uses
-`<pactl get-default-sink>.monitor`. Once wf-recorder has exited the lamp
-turns amber while `ffmpeg -af loudnorm -c:v copy` writes a normalized copy,
-which replaces the capture when it worked. ffmpeg gets a minute plus the
-capture's length; the capture stays as recorded when it fails. The snapshot
-lists captures in the pass as `saving`, and the next capture can record
-meanwhile.
+The CLI asks for a region honoring `screen.picker` (`auto`, `lineside`, or
+`slurp`; the drawer closes first). `auto` prefers
+[Lineside](https://github.com/Lamproom/lineside)'s `lineside pick` when it is on
+`PATH`, else `slurp`. Both print `X,Y WxH`. Then the daemon runs the recorder
+selected by `screen.backend` (`auto`, `gpu-screen-recorder`, `wf-recorder`, or
+`ffmpeg`):
+
+- `gpu-screen-recorder` (preferred on Linux under `auto`): `-w WxH+X+Y` with
+  `-a default_output` for `screen.audio = "monitor"`, omitted for `"none"`,
+  or `-a device:<name>` otherwise, and `-o <path>`.
+- `wf-recorder`: `-y -g <region> [--audio=<source>] -f <path>`.
+  `screen.audio = "monitor"` uses the native PipeWire `default.audio.sink`
+  monitor, falling back to `pactl get-default-sink` only when metadata has not
+  reported a sink and `pactl` is installed.
+- `ffmpeg`: cross-platform fallback (`gdigrab` on Windows, `avfoundation` on
+  macOS).
+
+Once the recorder has exited the lamp turns amber while `ffmpeg -af loudnorm
+-c:v copy` writes a normalized copy, which replaces the capture when it worked.
+If `ffmpeg` is not installed, the loudness pass is skipped cleanly and the
+capture stays as recorded. ffmpeg gets a minute plus the capture's length; the
+capture stays as recorded when it fails. The snapshot lists captures in the
+pass as `saving`, and the next capture can record meanwhile.
 
 ### Do not disturb
 
@@ -329,11 +340,31 @@ records in its own process, so its own entry is **ours**.
 
 ## Dictation
 
-voxtype keeps `$XDG_RUNTIME_DIR/voxtype/state` (`idle`, `recording`,
-`transcribing`) and `pid`. The daemon watches that folder with inotify (and
-`$XDG_RUNTIME_DIR` until the folder exists) and voxtype's pid with a pidfd,
-so a crash turns dictation off without polling. A dead pid reads as
-`stopped`.
+Logbook owns dictation when `[stt].backend` resolves to `cmd` or `http`, and
+delegates to `voxtype` when it resolves to `voxtype`.
+
+- `auto`: `http` when `stt.url` is set, else custom `stt.command`, else
+  `whisper-cli` on `PATH` with `stt.model` present, else `voxtype` if alive or
+  on `PATH`, else unavailable.
+- Runtime state is written atomically to `$XDG_RUNTIME_DIR/logbook/dictation-state`
+  (`idle`, `recording`, `transcribing`) for key-release wrappers.
+- Recording uses `capture::start` (`pw-record` on Linux, `cpal` on Windows and
+  macOS) capped at `dictate.max_secs`.
+- Delivery copies text to the daemon's native Wayland clipboard
+  (`ext-data-control-v1`, falling back to `wlr-data-control-v1`, then
+  `wl-copy`) and, when `dictate.delivery = "paste"` on Linux, emits a native
+  `zwp-virtual-keyboard-v1` paste chord (`Ctrl+Shift+V` for
+  `dictate.terminal_classes`, `Ctrl+V` otherwise, falling back to `wtype`).
+- Native history appends JSON lines to
+  `~/.local/share/logbook/dictation-history.jsonl` (mode `0600`) when
+  `dictate.history` is enabled and not paused.
+
+Desktop notifications on Linux call `org.freedesktop.Notifications.Notify` over
+D-Bus (`zbus`), falling back to `notify-send` only if D-Bus fails.
+
+When `voxtype` is the active backend, Logbook still watches
+`$XDG_RUNTIME_DIR/voxtype/state` and `pid` with inotify and pidfd, and reads
+history through `voxtype history list --json`.
 
 ### History
 
@@ -463,6 +494,14 @@ reaches it the same way.
 {"cmd":"queue_brief","dir":"..."}
 {"cmd":"forget_brief","dir":"..."}
 {"cmd":"rescan"}
+{"cmd":"copy_text","text":"..."}
+{"cmd":"dictate_start"}
+{"cmd":"dictate_stop"}
+{"cmd":"dictate_cancel"}
+{"cmd":"dictate_toggle"}
+{"cmd":"dictate_copy","id":"20261229-040000-0001"}
+{"cmd":"dictate_paste","id":"20261229-040000-0001"}
+{"cmd":"dictate_toggle_history"}
 {"cmd":"snapshot"}
 {"cmd":"subscribe","kind":"bar"}
 {"cmd":"subscribe","kind":"board"}
@@ -514,6 +553,8 @@ transcribe = true     # queue a transcript on stop
 
 [screen]
 dir = "~/Videos"
+backend = "auto"      # "auto", "gpu-screen-recorder", "wf-recorder", or "ffmpeg"
+picker = "auto"       # "auto", "lineside", or "slurp"
 audio = "monitor"     # "monitor", "none", or a PipeWire source name
 loudnorm = true
 dnd = true
@@ -521,9 +562,23 @@ dnd = true
 [transcribe]
 runner = "auto"       # "auto", "switchyard" or "direct"
 task = "logbook-transcribe"
-command = ["voxtype", "transcribe"]   # the WAV path is appended
+command = ["voxtype", "transcribe"]   # legacy default routes through [stt] when non-voxtype
 wrap = ["lowprio"]    # what a direct run is wrapped in
 post_command = []     # optional hook run after transcript.md is written
+
+[stt]
+backend = "auto"      # "auto", "cmd", "http", or "voxtype"
+model = "~/.local/share/logbook/models/ggml-base.en.bin"
+language = "en"
+command = []          # empty uses default whisper-cli invocation
+# url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+# api_key_env = "STT_API_KEY"
+
+[dictate]
+delivery = "paste"    # "paste" or "clipboard"
+max_secs = 60
+history = true
+terminal_classes = ["kitty", "float-term", "foot", "Alacritty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty"]
 
 [timetable]
 enabled = true        # attach calendar title/attendees from Timetable on start

@@ -38,6 +38,9 @@ impl What {
     }
 }
 
+/// Largest text payload accepted by [`Request::CopyText`].
+pub const MAX_COPY_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "cmd", rename_all = "snake_case")]
 pub enum Request {
@@ -121,8 +124,30 @@ pub enum Request {
     ForgetBrief {
         dir: String,
     },
-    /// Lists the recordings on disk and voxtype's dictation history again.
+    /// Lists the recordings on disk and dictation history again.
     Rescan,
+    /// Puts UTF-8 text onto the daemon-owned clipboard selection.
+    CopyText {
+        text: String,
+    },
+    /// Starts dictation recording.
+    DictateStart,
+    /// Stops dictation recording and delivers transcribed text.
+    DictateStop,
+    /// Cancels an active dictation recording without transcribing.
+    DictateCancel,
+    /// Toggles dictation recording on or off.
+    DictateToggle,
+    /// Copies one dictation history entry by id.
+    DictateCopy {
+        id: String,
+    },
+    /// Copies and pastes one dictation history entry by id.
+    DictatePaste {
+        id: String,
+    },
+    /// Toggles native dictation history recording on/paused/resumed.
+    DictateToggleHistory,
     /// Sent by `logbook transcribe` as it goes.
     Progress {
         dir: String,
@@ -345,6 +370,39 @@ mod tests {
         )
         .unwrap();
         assert!(matches!(r, Request::Show { anchor: Some(_) }));
+
+        let r: Request = serde_json::from_str(r#"{"cmd":"copy_text","text":"hello"}"#).unwrap();
+        assert_eq!(
+            r,
+            Request::CopyText {
+                text: "hello".into()
+            }
+        );
+        for (json, want) in [
+            (r#"{"cmd":"dictate_start"}"#, Request::DictateStart),
+            (r#"{"cmd":"dictate_stop"}"#, Request::DictateStop),
+            (r#"{"cmd":"dictate_cancel"}"#, Request::DictateCancel),
+            (r#"{"cmd":"dictate_toggle"}"#, Request::DictateToggle),
+            (
+                r#"{"cmd":"dictate_copy","id":"20261229-040000-0001"}"#,
+                Request::DictateCopy {
+                    id: "20261229-040000-0001".into(),
+                },
+            ),
+            (
+                r#"{"cmd":"dictate_paste","id":"20261229-040000-0001"}"#,
+                Request::DictatePaste {
+                    id: "20261229-040000-0001".into(),
+                },
+            ),
+            (
+                r#"{"cmd":"dictate_toggle_history"}"#,
+                Request::DictateToggleHistory,
+            ),
+        ] {
+            assert_eq!(serde_json::from_str::<Request>(json).unwrap(), want);
+            assert_eq!(serde_json::to_string(&want).unwrap(), json);
+        }
     }
 
     #[test]

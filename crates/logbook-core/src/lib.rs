@@ -5,6 +5,7 @@
 //! PipeWire's graph, voxtype's state and Switchyard's snapshot.
 
 pub mod config;
+pub mod dictation;
 pub mod library;
 pub mod media;
 pub mod mic;

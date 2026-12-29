@@ -82,6 +82,34 @@ pub fn state_dir() -> PathBuf {
     }
 }
 
+/// User data that persists across reboots (native dictation history and local
+/// models).
+pub fn data_dir() -> PathBuf {
+    if let Some(d) = env_dir("LOGBOOK_DATA_DIR") {
+        return d;
+    }
+    #[cfg(windows)]
+    {
+        local_app_data().join("logbook").join("data")
+    }
+    #[cfg(not(windows))]
+    {
+        env_dir("XDG_DATA_HOME")
+            .unwrap_or_else(|| home().join(".local/share"))
+            .join("logbook")
+    }
+}
+
+/// Native dictation history (JSONL, one dictation per line).
+pub fn dictation_history_file() -> PathBuf {
+    data_dir().join("dictation-history.jsonl")
+}
+
+/// Live dictation state word (`idle`, `recording`, `transcribing`).
+pub fn dictation_state_file() -> PathBuf {
+    runtime_dir().join("dictation-state")
+}
+
 /// The user's runtime directory, which logout and reboot clear.
 pub fn xdg_runtime() -> Option<PathBuf> {
     env_dir("XDG_RUNTIME_DIR")

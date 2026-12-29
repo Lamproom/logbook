@@ -23,14 +23,15 @@ use crate::proc::{self, Owned, Sig};
 use crate::queue::{Ended, Queue, Saw};
 use anyhow::{anyhow, Result};
 use logbook_core::config::{Config, TimetableConfig};
+use logbook_core::dictation::{self, DictationEntry};
 use logbook_core::library::{Mark, MarkKind};
 use logbook_core::model::{
     self, BriefState, Dictation, History, Job, JobKind, JobState, Kind, Meeting, MicUser,
     Recording, Screen, ScreenPhase, Snapshot, Transcript,
 };
-use logbook_core::protocol::{Event, Reply, Request, SubKind, What};
+use logbook_core::protocol::{Event, Reply, Request, SubKind, What, MAX_COPY_BYTES};
 use logbook_core::transport::{Listener, Stream};
-use logbook_core::{library, now, paths, time, timetable, yard, Anchor};
+use logbook_core::{library, media, now, paths, time, timetable, yard, Anchor};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Write};
@@ -132,6 +133,26 @@ struct ScreenRun {
     /// `None` while it is being stopped.
     rec: Option<Owned>,
     pid: i32,
+    backend_name: &'static str,
+}
+
+struct DictateRun {
+    run_id: u64,
+    wav_path: PathBuf,
+    started: f64,
+    rec: Option<Box<dyn Recorder>>,
+    pid: Option<i32>,
+    stopping: bool,
+    cancelled: bool,
+}
+
+struct DictateTranscribe {
+    run_id: u64,
+    started: f64,
+    wav_path: PathBuf,
+    stt_pgid: Option<i32>,
+    cancel: Arc<AtomicBool>,
+    delivering: bool,
 }
 
 /// A capture in its loudness pass.
@@ -149,6 +170,8 @@ struct Live {
     meeting_pgid: Option<i32>,
     screen: Option<String>,
     screen_pgid: Option<i32>,
+    dictate_pgid: Option<i32>,
+    dictate_wav: Option<String>,
     transcribe_pgid: Option<i32>,
     brief_pgid: Option<i32>,
     /// Chunk recorders being stopped, and loudness passes.
@@ -174,6 +197,17 @@ struct State {
     /// The daemon is shutting down: nothing starts any more.
     closing: bool,
     dictation: Dictation,
+    vox_dictation: Dictation,
+    /// Active native dictation phase (Recording or Transcribing); never
+    /// overwritten by `voxwatch`.
+    native_dictation: Option<Dictation>,
+    dictate_run: Option<DictateRun>,
+    dictate_transcribing: Option<DictateTranscribe>,
+    dictate_seq: u64,
+    dictate_starting: bool,
+    stt_backend: Option<String>,
+    dictate_history_enabled: bool,
+    dictate_history_paused: bool,
     mic: Vec<MicUser>,
     mic_known: bool,
     /// Since when voxtype has had the mic without saying it listens.
@@ -232,6 +266,8 @@ pub struct Daemon {
     /// Held while Switchyard is asked about a transcript or brief.
     looking: Mutex<()>,
     looking_brief: Mutex<()>,
+    #[cfg(target_os = "linux")]
+    clipboard: crate::clipboard::Clipboard,
 }
 
 type Shared = Arc<Daemon>;
@@ -266,32 +302,101 @@ fn config_mtime() -> Option<std::time::SystemTime> {
         .ok()
 }
 
-#[cfg(target_os = "linux")]
-pub fn notify(title: &str, body: &str, icon: &str) {
-    proc::detach("notify-send", &["-a", "Logbook", "-i", icon, title, body]);
+fn notify(title: &str, body: &str, icon: &str) {
+    crate::notify::send(title, body, icon);
 }
 
-#[cfg(target_os = "macos")]
-pub fn notify(title: &str, body: &str, _icon: &str) {
-    let script = format!(
-        "display notification {} with title {}",
-        applescript(body),
-        applescript(&format!("Logbook: {title}"))
-    );
-    proc::detach("osascript", &["-e", &script]);
+fn effective_dictation(st: &State) -> Dictation {
+    if let Some(active) = st.native_dictation {
+        active
+    } else if st.stt_backend.as_deref() == Some("voxtype") {
+        st.vox_dictation
+    } else if st.stt_backend.is_some() {
+        Dictation::Idle
+    } else {
+        Dictation::Stopped
+    }
 }
 
-/// A string literal for AppleScript.
-#[cfg(target_os = "macos")]
-fn applescript(s: &str) -> String {
-    format!("\"{}\"", s.replace('\\', "\\\\").replace('"', "\\\""))
+fn sync_dictation(st: &mut State) -> bool {
+    let next = effective_dictation(st);
+    let changed = st.dictation != next;
+    st.dictation = next;
+    changed
 }
 
-/// Windows notifications need an installed app identity; until Logbook has
-/// one, `logbook status` and the log say what happened.
-#[cfg(windows)]
-pub fn notify(title: &str, body: &str, _icon: &str) {
-    log!("{title}: {body}");
+fn dictate_history_prefs_file() -> PathBuf {
+    paths::state_dir().join("dictate-history.json")
+}
+
+fn load_dictate_history_prefs(config_enabled: bool, cfg_had_error: bool) -> (bool, bool) {
+    #[derive(Deserialize)]
+    struct Prefs {
+        config_enabled: bool,
+        enabled: bool,
+        paused: bool,
+    }
+    std::fs::read_to_string(dictate_history_prefs_file())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Prefs>(&s).ok())
+        .filter(|p| cfg_had_error || p.config_enabled == config_enabled)
+        .map_or((config_enabled, false), |p| (p.enabled, p.paused))
+}
+
+fn save_dictate_history_prefs(config_enabled: bool, enabled: bool, paused: bool) {
+    let path = dictate_history_prefs_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    let body = serde_json::json!({
+        "config_enabled": config_enabled,
+        "enabled": enabled,
+        "paused": paused,
+    })
+    .to_string();
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+/// Writes the current effective dictation state while the state lock is held,
+/// so a late worker can never overwrite a newer `recording` state.
+fn write_dictation_state(st: &State) {
+    let word = match st.dictation {
+        Dictation::Recording => "recording\n",
+        Dictation::Transcribing => "transcribing\n",
+        Dictation::Idle | Dictation::Stopped => "idle\n",
+    };
+    let path = paths::dictation_state_file();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, word).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn deliver_clipboard(d: &Shared, text: &str) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        match d.clipboard.set(text.as_bytes().to_vec()) {
+            Ok(()) => Ok(()),
+            Err(e) => {
+                if paths::which("wl-copy").is_some() {
+                    log!("native clipboard failed ({e}); falling back to wl-copy");
+                    return crate::cli::to_clipboard_tool(text.as_bytes());
+                }
+                Err(anyhow!("clipboard unavailable: {e}"))
+            }
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = d;
+        crate::cli::to_clipboard_tool(text.as_bytes())
+    }
 }
 
 // ---------------------------------------------------------------- snapshot
@@ -356,6 +461,8 @@ fn refresh(st: &mut State) {
         brief_jobs: st.brief_queue.jobs().to_vec(),
         recordings,
         history: st.history.clone(),
+        stt_backend: st.stt_backend.clone(),
+        default_sink: crate::micwatch::default_sink(),
         dnd_held: st.dnd_held,
         config_error: st.cfg_error.clone(),
         problem: st.problem.clone(),
@@ -446,11 +553,24 @@ fn should_rescan_history(watched: bool, known: bool) -> bool {
 fn write_live(st: &State) {
     let mut other = st.retiring.clone();
     other.extend(st.saving.iter().filter_map(|s| s.pgid));
+    if let Some(pgid) = st.dictate_transcribing.as_ref().and_then(|t| t.stt_pgid) {
+        other.push(pgid);
+    }
     let live = Live {
         meeting: st.meeting.as_ref().map(|m| m.info.dir.clone()),
         meeting_pgid: st.meeting.as_ref().and_then(|m| m.pid),
         screen: st.screen.as_ref().map(|s| s.info.path.clone()),
         screen_pgid: st.screen.as_ref().map(|s| s.pid),
+        dictate_pgid: st.dictate_run.as_ref().and_then(|r| r.pid),
+        dictate_wav: st
+            .dictate_run
+            .as_ref()
+            .map(|r| r.wav_path.display().to_string())
+            .or_else(|| {
+                st.dictate_transcribing
+                    .as_ref()
+                    .map(|t| t.wav_path.display().to_string())
+            }),
         transcribe_pgid: st.direct.as_ref().map(|(_, r)| r.pid()),
         brief_pgid: st.brief_direct.as_ref().map(|(_, r)| r.pid()),
         other_pgids: other,
@@ -475,6 +595,7 @@ fn update_pids(st: &mut State) {
             .as_ref()
             .and_then(|m| m.pid)
             .into_iter()
+            .chain(st.dictate_run.as_ref().and_then(|r| r.pid))
             .chain(st.screen.as_ref().map(|s| s.pid))
             .map(|p| p as u32),
     );
@@ -585,36 +706,46 @@ fn rescan(d: &Shared) {
     });
 }
 
-/// voxtype, the dictation backend, runs only on Linux.
-const VOXTYPE: bool = cfg!(target_os = "linux");
-
 /// How long `voxtype history list` may take; it reads a week of day files
 /// and gunzips older ones only as far as it needs.
 const HISTORY_WAIT: Duration = Duration::from_secs(10);
 
-/// Asks voxtype for its dictation history again, off the lock. voxtype is
-/// the backend: Logbook reads what `voxtype history list --json` prints and
-/// never the day files. Without voxtype, or with one older than 1.3, the
-/// history is unknown. One that fails to answer once keeps what it said
-/// last.
+/// Refreshes dictation history off the lock: uses `voxtype history list --json`
+/// when the resolved STT backend is voxtype on Linux, otherwise reads Logbook's
+/// native JSONL history file on all platforms.
 fn rescan_history(d: &Shared) {
-    if !VOXTYPE {
-        return;
-    }
     let d = d.clone();
     std::thread::spawn(move || {
         let _g = d.history_scan.lock().unwrap_or_else(|e| e.into_inner());
-        let limit = d.lock().cfg.drawer.recent.max(1).to_string();
-        let history = proc::output(
-            "voxtype",
-            &["history", "list", "--json", "-n", &limit],
-            HISTORY_WAIT,
-        )
-        .and_then(|out| logbook_core::voxtype::history(&out));
-        let history = match history {
-            Some(h) => h,
-            None if paths::which("voxtype").is_some() => return,
-            None => History::default(),
+        let (cfg, enabled, paused, limit) = {
+            let st = d.lock();
+            (
+                st.cfg.clone(),
+                st.dictate_history_enabled,
+                st.dictate_history_paused,
+                st.cfg.drawer.recent.max(1),
+            )
+        };
+        let use_voxtype = cfg!(target_os = "linux")
+            && matches!(
+                crate::stt::resolve_backend(&cfg),
+                crate::stt::ResolvedStt::Voxtype
+            );
+        let history = if use_voxtype {
+            let limit_s = limit.to_string();
+            let got = proc::output(
+                "voxtype",
+                &["history", "list", "--json", "-n", &limit_s],
+                HISTORY_WAIT,
+            )
+            .and_then(|out| logbook_core::voxtype::history(&out));
+            match got {
+                Some(h) => h,
+                None if paths::which("voxtype").is_some() => return,
+                None => History::default(),
+            }
+        } else {
+            dictation::load_history(&paths::dictation_history_file(), enabled, paused, limit)
         };
         let mut st = d.lock();
         if st.history != history {
@@ -1245,7 +1376,11 @@ fn set_title(d: &Shared, dir: Option<String>, title: String) -> Result<String> {
 fn audio_source(cfg: &Config) -> Option<String> {
     match cfg.screen.audio.trim() {
         "none" | "" => None,
-        "monitor" => proc::output("pactl", &["get-default-sink"], Duration::from_secs(3))
+        "monitor" => crate::micwatch::default_sink()
+            .or_else(|| {
+                paths::which("pactl")?;
+                proc::output("pactl", &["get-default-sink"], Duration::from_secs(3))
+            })
             .map(|s| format!("{}.monitor", s.trim()))
             .filter(|s| s != ".monitor"),
         other => Some(other.to_string()),
@@ -1253,16 +1388,14 @@ fn audio_source(cfg: &Config) -> Option<String> {
 }
 
 fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
-    if !cfg!(target_os = "linux") {
-        return Err(anyhow!(
-            "recording the screen is not on this platform yet (Linux records with wf-recorder)"
-        ));
-    }
-    let geometry = geometry.filter(|g| !g.trim().is_empty()).ok_or_else(|| {
-        anyhow!("a screen recording needs a region (logbook start screen asks slurp)")
-    })?;
+    let geometry = geometry
+        .map(|g| g.trim().to_string())
+        .filter(|g| !g.is_empty());
     let cfg = d.lock().cfg.clone();
-    let audio = audio_source(&cfg);
+    let audio = match crate::screen::resolve(&cfg) {
+        Ok(crate::screen::ScreenBackend::GpuScreenRecorder) => None,
+        _ => audio_source(&cfg),
+    };
     {
         let mut st = d.lock();
         if st.closing {
@@ -1279,27 +1412,19 @@ fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
             .map_err(|e| anyhow!("cannot create {}: {e}", dir.display()))?;
         let t = now();
         let path = dir.join(time::screen_name(t));
-        let mut cmd = Command::new("wf-recorder");
-        cmd.args(["-y", "-g", geometry.trim()]);
-        if let Some(a) = &audio {
-            cmd.arg(format!("--audio={a}"));
-        }
-        cmd.arg("-f")
-            .arg(&path)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
-        let rec = proc::spawn(cmd, Sig::Int)?;
+        let (backend, rec) =
+            crate::screen::start(&cfg, geometry.as_deref(), audio.as_deref(), &path)?;
         st.screen = Some(ScreenRun {
             info: Screen {
                 path: path.display().to_string(),
                 started: t,
                 phase: ScreenPhase::Recording,
-                geometry: geometry.trim().to_string(),
+                geometry: geometry.unwrap_or_else(|| "desktop".into()),
                 processing_since: None,
             },
             pid: rec.pid(),
             rec: Some(rec),
+            backend_name: backend.name(),
         });
         st.problem = None;
         update_pids(&mut st);
@@ -1312,19 +1437,20 @@ fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
     Ok("recording the screen".into())
 }
 
-/// Stops wf-recorder and moves the capture on to its loudness pass. `None`
-/// when no capture records.
-fn end_screen(d: &Shared, grace: Duration) -> Option<Result<Screen, String>> {
-    let mut rec = {
+/// Stops the screen recorder and moves the capture on to its loudness pass.
+/// `None` when no capture records.
+fn end_screen(d: &Shared, grace: Duration) -> Option<Result<(Screen, &'static str), String>> {
+    let (mut rec, backend_name) = {
         let mut st = d.lock();
         let s = st.screen.as_mut()?;
         let Some(rec) = s.rec.take() else {
             return Some(Err("the screen capture is already stopping".into()));
         };
+        let backend_name = s.backend_name;
         st.inflight += 1;
-        rec
+        (rec, backend_name)
     };
-    // wf-recorder writes the MP4 index on SIGINT; give it time.
+    // Recorders write the MP4 index on SIGINT; give them time.
     rec.stop(Sig::Int, grace);
     drop(rec);
     let mut st = d.lock();
@@ -1338,7 +1464,7 @@ fn end_screen(d: &Shared, grace: Duration) -> Option<Result<Screen, String>> {
             info: info.clone(),
             pgid: None,
         });
-        info
+        (info, backend_name)
     });
     st.inflight -= 1;
     update_pids(&mut st);
@@ -1350,10 +1476,10 @@ fn end_screen(d: &Shared, grace: Duration) -> Option<Result<Screen, String>> {
     ended.map(Ok)
 }
 
-/// Stops wf-recorder, then runs the loudness pass with the lamp amber. The
-/// next capture can start meanwhile.
+/// Stops the screen recorder, then runs the loudness pass (if ffmpeg is
+/// installed) with the lamp amber. The next capture can start meanwhile.
 fn stop_screen(d: &Shared) -> Option<String> {
-    let info = match end_screen(d, Duration::from_secs(10))? {
+    let (info, backend_name) = match end_screen(d, Duration::from_secs(10))? {
         Ok(i) => i,
         Err(said) => return Some(said),
     };
@@ -1364,7 +1490,12 @@ fn stop_screen(d: &Shared) -> Option<String> {
         let there = path.exists();
         let loudnorm = d2.lock().cfg.screen.loudnorm;
         if loudnorm && there {
-            if let Err(e) = normalize(&d2, path) {
+            if paths::which("ffmpeg").is_none() {
+                log!(
+                    "ffmpeg not found; skipping loudness pass for {}",
+                    path.display()
+                );
+            } else if let Err(e) = normalize(&d2, path) {
                 d2.lock().problem = Some(format!("loudness pass: {e:#}"));
             }
         }
@@ -1372,7 +1503,7 @@ fn stop_screen(d: &Shared) -> Option<String> {
             let mut st = d2.lock();
             st.saving.retain(|s| s.info.path != info.path);
             if !there {
-                st.problem = Some("wf-recorder wrote no file".into());
+                st.problem = Some(format!("{backend_name} wrote no file"));
             }
             write_live(&st);
             refresh(&mut st);
@@ -1391,7 +1522,7 @@ fn stop_screen(d: &Shared) -> Option<String> {
         } else {
             notify(
                 "Screen recording failed",
-                "wf-recorder wrote no file",
+                &format!("{backend_name} wrote no file"),
                 "dialog-error",
             );
         }
@@ -1445,6 +1576,722 @@ fn normalize(d: &Shared, path: &Path) -> Result<()> {
     };
     let _ = std::fs::remove_file(&tmp);
     result
+}
+
+// ---------------------------------------------------------------- dictation
+
+fn dictation_is_voxtype(cfg: &Config) -> bool {
+    cfg!(target_os = "linux")
+        && matches!(
+            crate::stt::resolve_backend(cfg),
+            crate::stt::ResolvedStt::Voxtype
+        )
+}
+
+fn run_voxtype(args: &[&str]) -> Result<String> {
+    let status = proc::command("voxtype")
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map_err(|e| anyhow!("cannot run voxtype: {e}"))?;
+    if !status.success() {
+        return Err(anyhow!("voxtype {} exited with {status}", args.join(" ")));
+    }
+    Ok(String::new())
+}
+
+fn dictate_wav_path(run_id: u64) -> PathBuf {
+    paths::runtime_dir().join(format!("dictate-{run_id}.wav"))
+}
+
+fn paste_text_for_app(d: &Shared, cfg: &Config, text: &str, app: Option<&str>) -> Result<()> {
+    deliver_clipboard(d, text)?;
+    #[cfg(target_os = "linux")]
+    {
+        let terminal =
+            app.is_some_and(|a| crate::paste::is_terminal_class(a, &cfg.dictate.terminal_classes));
+        crate::paste::paste_chord(terminal)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (cfg, app);
+        Ok(())
+    }
+}
+
+fn dictate_start(d: &Shared) -> Result<String> {
+    let (cfg, run_id, wav_path) = {
+        let mut st = d.lock();
+        if st.closing {
+            return Err(anyhow!("the daemon is stopping"));
+        }
+        if dictation_is_voxtype(&st.cfg) && st.dictate_run.is_none() {
+            drop(st);
+            return run_voxtype(&["record", "start"])
+                .map(|_| "dictation started".into())
+                .map_err(|e| {
+                    notify("Dictation", &format!("{e:#}"), "dialog-error");
+                    e
+                });
+        }
+        if let crate::stt::ResolvedStt::Unavailable(why) = crate::stt::resolve_backend(&st.cfg) {
+            drop(st);
+            notify("Dictation", &why, "dialog-error");
+            return Err(anyhow!("no STT backend: {why}"));
+        }
+        if let Some(r) = &st.dictate_run {
+            if r.stopping {
+                return Err(anyhow!("dictation is still stopping"));
+            }
+            return Ok("already dictating".into());
+        }
+        if st.native_dictation == Some(Dictation::Transcribing) {
+            let msg = "still transcribing the last dictation";
+            notify("Dictation", msg, "dialog-warning");
+            return Err(anyhow!(msg));
+        }
+        if st.dictate_starting {
+            return Ok("already starting dictation".into());
+        }
+        st.dictate_seq = st.dictate_seq.wrapping_add(1);
+        let run_id = st.dictate_seq;
+        let wav_path = dictate_wav_path(run_id);
+        st.dictate_starting = true;
+        st.inflight += 1;
+        (st.cfg.clone(), run_id, wav_path)
+    };
+    if let Some(parent) = wav_path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let started = now();
+    let opened = crate::capture::start(&cfg.meeting.source, &wav_path);
+    let ok = match opened {
+        Ok(rec) => {
+            let mut st = d.lock();
+            st.dictate_starting = false;
+            st.inflight -= 1;
+            let pid = rec.pid();
+            st.dictate_run = Some(DictateRun {
+                run_id,
+                wav_path,
+                started,
+                rec: Some(rec),
+                pid,
+                stopping: false,
+                cancelled: false,
+            });
+            st.native_dictation = Some(Dictation::Recording);
+            sync_dictation(&mut st);
+            st.problem = None;
+            update_pids(&mut st);
+            write_live(&st);
+            write_dictation_state(&st);
+            refresh(&mut st);
+            d.cv.notify_all();
+            drop(st);
+            flush(d);
+            true
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&wav_path);
+            let mut st = d.lock();
+            st.dictate_starting = false;
+            st.inflight -= 1;
+            st.native_dictation = None;
+            sync_dictation(&mut st);
+            let msg = format!("dictation did not start: {e:#}");
+            st.problem = Some(msg.clone());
+            update_pids(&mut st);
+            write_live(&st);
+            write_dictation_state(&st);
+            refresh(&mut st);
+            d.cv.notify_all();
+            drop(st);
+            notify("Dictation", &msg, "dialog-error");
+            flush(d);
+            return Err(e);
+        }
+    };
+    if ok {
+        let cap = Duration::from_secs(cfg.dictate.max_secs.clamp(1, 3600));
+        let d_timer = d.clone();
+        std::thread::spawn(move || {
+            let mut st = d_timer.lock();
+            let until = Instant::now() + cap;
+            loop {
+                let active = st
+                    .dictate_run
+                    .as_ref()
+                    .is_some_and(|r| r.run_id == run_id && !r.stopping);
+                if !active || st.closing {
+                    return;
+                }
+                let rem = until.saturating_duration_since(Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                st = d_timer
+                    .cv
+                    .wait_timeout(st, rem)
+                    .map(|(g, _)| g)
+                    .unwrap_or_else(|e| e.into_inner().0);
+            }
+            drop(st);
+            let _ = dictate_stop_for(&d_timer, Some(run_id));
+        });
+    }
+    Ok("dictating".into())
+}
+
+fn dictate_stop(d: &Shared) -> Result<String> {
+    dictate_stop_for(d, None)
+}
+
+fn dictate_stop_for(d: &Shared, expected_run_id: Option<u64>) -> Result<String> {
+    let (run_id, wav_path, started, rec, cfg, save_history) = {
+        let mut st = d.lock();
+        while st.dictate_starting {
+            st = d.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if st.dictate_run.is_none() {
+            if st.native_dictation == Some(Dictation::Transcribing) {
+                return Ok("already transcribing".into());
+            }
+            if expected_run_id.is_none() && dictation_is_voxtype(&st.cfg) {
+                drop(st);
+                return run_voxtype(&["record", "stop"])
+                    .map(|_| "dictation stopped".into())
+                    .map_err(|e| {
+                        notify("Dictation", &format!("{e:#}"), "dialog-error");
+                        e
+                    });
+            }
+            return Ok("not dictating".into());
+        }
+        let r = st.dictate_run.as_mut().unwrap();
+        if let Some(want) = expected_run_id {
+            if r.run_id != want {
+                return Ok("dictation timer skipped".into());
+            }
+        }
+        if r.stopping {
+            return Ok("dictation is already stopping".into());
+        }
+        r.stopping = true;
+        let run_id = r.run_id;
+        let wav_path = r.wav_path.clone();
+        let started = r.started;
+        let rec = r.rec.take();
+        st.inflight += 1;
+        (
+            run_id,
+            wav_path,
+            started,
+            rec,
+            st.cfg.clone(),
+            st.dictate_history_enabled && !st.dictate_history_paused,
+        )
+    };
+    if let Some(mut rec) = rec {
+        rec.stop();
+    }
+    let elapsed_secs = (now() - started).max(0.0);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let cancelled_while_stopping = {
+        let mut st = d.lock();
+        let cancelled = st.dictate_run.as_ref().is_some_and(|r| r.cancelled) || st.closing;
+        if cancelled {
+            let closing = st.closing;
+            st.dictate_run = None;
+            st.native_dictation = None;
+            st.inflight -= 1;
+            sync_dictation(&mut st);
+            update_pids(&mut st);
+            write_live(&st);
+            write_dictation_state(&st);
+            refresh(&mut st);
+            d.cv.notify_all();
+            Some(closing)
+        } else {
+            st.dictate_run = None;
+            st.native_dictation = Some(Dictation::Transcribing);
+            st.dictate_transcribing = Some(DictateTranscribe {
+                run_id,
+                started,
+                wav_path: wav_path.clone(),
+                stt_pgid: None,
+                cancel: cancel.clone(),
+                delivering: false,
+            });
+            sync_dictation(&mut st);
+            st.inflight -= 1;
+            update_pids(&mut st);
+            write_live(&st);
+            write_dictation_state(&st);
+            refresh(&mut st);
+            d.cv.notify_all();
+            None
+        }
+    };
+    if let Some(closing) = cancelled_while_stopping {
+        let _ = std::fs::remove_file(&wav_path);
+        if save_history && !closing {
+            let entry = DictationEntry {
+                id: dictation::make_id(started, run_id),
+                started_at: time::iso8601(started),
+                duration_secs: 0.0,
+                text: String::new(),
+                app: None,
+                outcome: "cancelled".into(),
+                error: None,
+            };
+            let _ = dictation::append_entry(&paths::dictation_history_file(), &entry);
+        }
+        flush(d);
+        if !closing {
+            rescan_history(d);
+        }
+        return Ok("dictation cancelled".into());
+    }
+    flush(d);
+
+    let d_work = d.clone();
+    std::thread::spawn(move || {
+        let is_cancelled = |d_ref: &Shared| -> bool {
+            if cancel.load(Ordering::Acquire) {
+                return true;
+            }
+            let st = d_ref.lock();
+            st.closing
+                || st
+                    .dictate_transcribing
+                    .as_ref()
+                    .is_none_or(|t| t.run_id != run_id)
+        };
+        let finish_cancelled = |d_ref: &Shared| {
+            let mut st = d_ref.lock();
+            if st
+                .dictate_transcribing
+                .as_ref()
+                .is_some_and(|t| t.run_id == run_id)
+            {
+                st.dictate_transcribing = None;
+                st.native_dictation = None;
+                sync_dictation(&mut st);
+                write_live(&st);
+                write_dictation_state(&st);
+                refresh(&mut st);
+                d_ref.cv.notify_all();
+            }
+            drop(st);
+            flush(d_ref);
+        };
+
+        // Gate out missing, empty, very short, or near-silent clips before
+        // calling STT so accidental key taps never paste hallucinated text.
+        const MIN_DICTATE_SECS: f64 = 0.35;
+        const MIN_DICTATE_RMS: f32 = 0.003;
+        let stats = media::wav_stats(&wav_path);
+        let duration_secs = stats.map(|(s, _)| s).unwrap_or(0.0);
+        let too_quiet = stats.is_none_or(|(s, rms)| s < MIN_DICTATE_SECS || rms < MIN_DICTATE_RMS);
+
+        let stt_result = if too_quiet {
+            Ok(String::new())
+        } else {
+            let stt_timeout = Duration::from_secs(
+                60u64
+                    .saturating_add((duration_secs.ceil() as u64).saturating_mul(2))
+                    .clamp(120, 1800),
+            );
+            let d_pid = d_work.clone();
+            let cancel_pid = cancel.clone();
+            crate::stt::transcribe_wav_tracked(&cfg, &wav_path, Some(stt_timeout), move |pgid| {
+                let mut st = d_pid.lock();
+                let stale = cancel_pid.load(Ordering::Acquire)
+                    || st
+                        .dictate_transcribing
+                        .as_ref()
+                        .is_none_or(|t| t.run_id != run_id);
+                if stale {
+                    drop(st);
+                    if let Some(p) = pgid {
+                        proc::end_group(p);
+                    }
+                    return;
+                }
+                if let Some(t) = st
+                    .dictate_transcribing
+                    .as_mut()
+                    .filter(|t| t.run_id == run_id)
+                {
+                    t.stt_pgid = pgid;
+                    write_live(&st);
+                }
+            })
+        };
+        let _ = std::fs::remove_file(&wav_path);
+
+        if is_cancelled(&d_work) {
+            finish_cancelled(&d_work);
+            return;
+        }
+
+        // Re-query focused window right before delivery so switching between
+        // a terminal and another app during STT uses the right paste chord.
+        #[cfg(target_os = "linux")]
+        let app = crate::paste::focused_app();
+        #[cfg(not(target_os = "linux"))]
+        let app: Option<String> = None;
+
+        let (text, outcome, error) = match stt_result {
+            Ok(raw) => {
+                let text = raw.trim().to_string();
+                if text.is_empty() {
+                    if elapsed_secs.max(duration_secs) >= 1.0 {
+                        notify("Dictation", "Nothing heard", "dialog-information");
+                    }
+                    (text, "empty".to_string(), None)
+                } else {
+                    let claimed = {
+                        let mut st = d_work.lock();
+                        if cancel.load(Ordering::Acquire) || st.closing {
+                            false
+                        } else if let Some(t) = st
+                            .dictate_transcribing
+                            .as_mut()
+                            .filter(|t| t.run_id == run_id)
+                        {
+                            t.delivering = true;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if !claimed {
+                        finish_cancelled(&d_work);
+                        return;
+                    }
+                    let delivery = cfg.dictate.delivery.trim().to_ascii_lowercase();
+                    if delivery != "paste" && delivery != "clipboard" {
+                        log!("unknown dictate.delivery `{delivery}`; falling back to clipboard");
+                    }
+                    let delivered = if delivery == "paste" {
+                        paste_text_for_app(&d_work, &cfg, &text, app.as_deref())
+                    } else {
+                        deliver_clipboard(&d_work, &text)
+                    };
+                    match delivered {
+                        Ok(()) => (text, "delivered".to_string(), None),
+                        Err(e) => (text, "output_failed".to_string(), Some(format!("{e:#}"))),
+                    }
+                }
+            }
+            Err(e) => (
+                String::new(),
+                "transcription_failed".to_string(),
+                Some(format!("{e:#}")),
+            ),
+        };
+
+        if save_history {
+            let entry = DictationEntry {
+                id: dictation::make_id(started, run_id),
+                started_at: time::iso8601(started),
+                duration_secs,
+                text,
+                app,
+                outcome: outcome.clone(),
+                error: error.clone(),
+            };
+            if let Err(e) = dictation::append_entry(&paths::dictation_history_file(), &entry) {
+                log!("cannot save dictation history: {e}");
+            }
+        }
+
+        let notify_err = error
+            .as_deref()
+            .filter(|_| outcome == "transcription_failed" || outcome == "output_failed")
+            .map(String::from);
+        {
+            let mut st = d_work.lock();
+            if let Some(err) = error {
+                if outcome == "transcription_failed" || outcome == "output_failed" {
+                    st.problem = Some(format!("dictation: {err}"));
+                }
+            }
+            if st
+                .dictate_transcribing
+                .as_ref()
+                .is_some_and(|t| t.run_id == run_id)
+            {
+                st.dictate_transcribing = None;
+                st.native_dictation = None;
+                sync_dictation(&mut st);
+                write_live(&st);
+                write_dictation_state(&st);
+                refresh(&mut st);
+                d_work.cv.notify_all();
+            }
+        }
+        if let Some(err) = notify_err {
+            notify("Dictation", &err, "dialog-error");
+        }
+        flush(&d_work);
+        rescan_history(&d_work);
+    });
+    Ok("transcribing dictation".into())
+}
+
+fn dictate_cancel(d: &Shared) -> Result<String> {
+    enum CancelAction {
+        Recording(u64, PathBuf, f64, Option<Box<dyn Recorder>>, bool),
+        Transcribing(u64, f64, Option<i32>, PathBuf, bool),
+    }
+    let action = {
+        let mut st = d.lock();
+        while st.dictate_starting {
+            st = d.cv.wait(st).unwrap_or_else(|e| e.into_inner());
+        }
+        if let Some(r) = st.dictate_run.as_mut() {
+            if r.stopping {
+                r.cancelled = true;
+                return Ok("dictation cancelled".into());
+            }
+            r.stopping = true;
+            let run_id = r.run_id;
+            let wav_path = r.wav_path.clone();
+            let started = r.started;
+            let rec = r.rec.take();
+            st.inflight += 1;
+            CancelAction::Recording(
+                run_id,
+                wav_path,
+                started,
+                rec,
+                st.dictate_history_enabled && !st.dictate_history_paused,
+            )
+        } else if st
+            .dictate_transcribing
+            .as_ref()
+            .is_some_and(|t| t.delivering)
+        {
+            return Ok("dictation is already delivering".into());
+        } else if let Some(mut t) = st.dictate_transcribing.take() {
+            t.cancel.store(true, Ordering::Release);
+            let pgid = t.stt_pgid.take();
+            let wav_path = t.wav_path;
+            let run_id = t.run_id;
+            let started = t.started;
+            let save_history = st.dictate_history_enabled && !st.dictate_history_paused;
+            st.native_dictation = None;
+            sync_dictation(&mut st);
+            write_live(&st);
+            write_dictation_state(&st);
+            refresh(&mut st);
+            d.cv.notify_all();
+            CancelAction::Transcribing(run_id, started, pgid, wav_path, save_history)
+        } else {
+            if dictation_is_voxtype(&st.cfg) {
+                drop(st);
+                return run_voxtype(&["record", "cancel"])
+                    .map(|_| "dictation cancelled".into())
+                    .map_err(|e| {
+                        notify("Dictation", &format!("{e:#}"), "dialog-error");
+                        e
+                    });
+            }
+            return Ok("not dictating".into());
+        }
+    };
+    match action {
+        CancelAction::Transcribing(run_id, started, pgid, wav_path, save_history) => {
+            if let Some(pgid) = pgid {
+                proc::end_group(pgid);
+            }
+            let _ = std::fs::remove_file(&wav_path);
+            if save_history {
+                let entry = DictationEntry {
+                    id: dictation::make_id(started, run_id),
+                    started_at: time::iso8601(started),
+                    duration_secs: 0.0,
+                    text: String::new(),
+                    app: None,
+                    outcome: "cancelled".into(),
+                    error: None,
+                };
+                let _ = dictation::append_entry(&paths::dictation_history_file(), &entry);
+            }
+            flush(d);
+            rescan_history(d);
+            Ok("dictation cancelled".into())
+        }
+        CancelAction::Recording(run_id, wav_path, started, rec, save_history) => {
+            if let Some(mut rec) = rec {
+                rec.stop();
+            }
+            let duration_secs = media::read_wav(&wav_path).map(|w| w.secs()).unwrap_or(0.0);
+            let _ = std::fs::remove_file(&wav_path);
+            if save_history {
+                let entry = DictationEntry {
+                    id: dictation::make_id(started, run_id),
+                    started_at: time::iso8601(started),
+                    duration_secs,
+                    text: String::new(),
+                    app: None,
+                    outcome: "cancelled".into(),
+                    error: None,
+                };
+                let _ = dictation::append_entry(&paths::dictation_history_file(), &entry);
+            }
+            {
+                let mut st = d.lock();
+                st.dictate_run = None;
+                st.native_dictation = None;
+                sync_dictation(&mut st);
+                st.inflight -= 1;
+                update_pids(&mut st);
+                write_live(&st);
+                write_dictation_state(&st);
+                refresh(&mut st);
+                d.cv.notify_all();
+            }
+            flush(d);
+            rescan_history(d);
+            Ok("dictation cancelled".into())
+        }
+    }
+}
+
+fn dictate_toggle(d: &Shared) -> Result<String> {
+    let (has_run, is_vox) = {
+        let st = d.lock();
+        (st.dictate_run.is_some(), dictation_is_voxtype(&st.cfg))
+    };
+    if has_run {
+        dictate_stop(d)
+    } else if is_vox {
+        run_voxtype(&["record", "toggle"])
+            .map(|_| "dictation toggled".into())
+            .map_err(|e| {
+                notify("Dictation", &format!("{e:#}"), "dialog-error");
+                e
+            })
+    } else {
+        dictate_start(d)
+    }
+}
+
+fn dictate_copy(d: &Shared, id: &str) -> Result<String> {
+    let is_vox = dictation_is_voxtype(&d.lock().cfg);
+    if is_vox {
+        run_voxtype(&["history", "copy", id])?;
+        return Ok("copied dictation".into());
+    }
+    let entry = dictation::find_entry(&paths::dictation_history_file(), id)
+        .ok_or_else(|| anyhow!("dictation `{id}` not found"))?;
+    if entry.text.is_empty() {
+        return Err(anyhow!("dictation `{id}` has no text"));
+    }
+    deliver_clipboard(d, &entry.text)?;
+    Ok("copied dictation".into())
+}
+
+fn dictate_paste(d: &Shared, id: &str) -> Result<String> {
+    let cfg = d.lock().cfg.clone();
+    if dictation_is_voxtype(&cfg) {
+        run_voxtype(&["history", "paste", id, "--delay-ms", "350"])?;
+        return Ok("pasted dictation".into());
+    }
+    let entry = dictation::find_entry(&paths::dictation_history_file(), id)
+        .ok_or_else(|| anyhow!("dictation `{id}` not found"))?;
+    if entry.text.is_empty() {
+        return Err(anyhow!("dictation `{id}` has no text"));
+    }
+    #[cfg(target_os = "linux")]
+    let app = crate::paste::focused_app();
+    #[cfg(not(target_os = "linux"))]
+    let app: Option<String> = None;
+    paste_text_for_app(d, &cfg, &entry.text, app.as_deref())?;
+    Ok("pasted dictation".into())
+}
+
+fn dictate_toggle_history(d: &Shared) -> Result<String> {
+    let msg = {
+        let mut st = d.lock();
+        let msg = if !st.dictate_history_enabled {
+            st.dictate_history_enabled = true;
+            st.dictate_history_paused = false;
+            "dictation history enabled"
+        } else if st.dictate_history_paused {
+            st.dictate_history_paused = false;
+            "dictation history resumed"
+        } else {
+            st.dictate_history_paused = true;
+            "dictation history paused"
+        };
+        save_dictate_history_prefs(
+            st.cfg.dictate.history,
+            st.dictate_history_enabled,
+            st.dictate_history_paused,
+        );
+        msg
+    };
+    rescan_history(d);
+    Ok(msg.into())
+}
+
+fn end_dictate(d: &Shared) {
+    let (rec_info, stt_info) = {
+        let mut st = d.lock();
+        let rec_info = st.dictate_run.as_mut().and_then(|r| {
+            if r.stopping {
+                None
+            } else {
+                r.stopping = true;
+                Some((r.wav_path.clone(), r.rec.take()))
+            }
+        });
+        if rec_info.is_some() {
+            st.inflight += 1;
+        }
+        let stt_info = st.dictate_transcribing.take().map(|mut t| {
+            t.cancel.store(true, Ordering::Release);
+            (t.stt_pgid.take(), t.wav_path)
+        });
+        (rec_info, stt_info)
+    };
+    if let Some((wav_path, mut rec)) = rec_info {
+        if let Some(mut r) = rec.take() {
+            r.stop();
+        }
+        let _ = std::fs::remove_file(&wav_path);
+        let mut st = d.lock();
+        st.dictate_run = None;
+        st.inflight -= 1;
+        st.native_dictation = None;
+        sync_dictation(&mut st);
+        update_pids(&mut st);
+        write_live(&st);
+        write_dictation_state(&st);
+        refresh(&mut st);
+        d.cv.notify_all();
+    }
+    if let Some((pgid, wav_path)) = stt_info {
+        if let Some(pgid) = pgid {
+            proc::end_group(pgid);
+        }
+        let _ = std::fs::remove_file(&wav_path);
+        let mut st = d.lock();
+        st.native_dictation = None;
+        sync_dictation(&mut st);
+        write_live(&st);
+        write_dictation_state(&st);
+        refresh(&mut st);
+        d.cv.notify_all();
+    }
+    flush(d);
 }
 
 // -------------------------------------------------------------- transcripts
@@ -1968,14 +2815,28 @@ fn config_changed(d: &Shared) {
         &st.cfg.screen.dir,
         st.cfg.drawer.recent,
     ) != (&cfg.meeting.dir, &cfg.screen.dir, cfg.drawer.recent);
+    let old_backend = st.stt_backend.clone();
+    let new_backend = crate::stt::resolve_backend(&cfg).kind().map(String::from);
+    let history_changed = st.cfg.dictate.history != cfg.dictate.history;
+    if history_changed {
+        st.dictate_history_enabled = cfg.dictate.history;
+        st.dictate_history_paused = false;
+        save_dictate_history_prefs(cfg.dictate.history, cfg.dictate.history, false);
+    }
     st.cfg = cfg;
     st.cfg_error = err;
+    st.stt_backend = new_backend.clone();
+    sync_dictation(&mut st);
+    write_dictation_state(&st);
     recompute_mic(&mut st);
     refresh(&mut st);
     drop(st);
     flush(d);
     if lists {
         rescan(d);
+    }
+    if old_backend != new_backend || history_changed {
+        rescan_history(d);
     }
 }
 
@@ -2069,7 +2930,7 @@ fn ticker(d: Shared) {
     let mut config = (Instant::now(), config_mtime());
     loop {
         let mut st = d.lock();
-        let recording = st.meeting.is_some() || st.screen.is_some();
+        let recording = st.meeting.is_some() || st.screen.is_some() || st.dictate_run.is_some();
         let job = st.queue.running().is_some();
         let brief_job = st.brief_queue.running().is_some();
         let mut wait = Duration::from_secs(3600);
@@ -2111,6 +2972,23 @@ fn ticker(d: Shared) {
             .and_then(|s| s.rec.as_mut())
             .and_then(|r| r.try_wait())
             .is_some();
+        let dictate_died = st
+            .dictate_run
+            .as_mut()
+            .filter(|r| !r.stopping)
+            .and_then(|r| r.rec.as_mut())
+            .and_then(|r| r.ended())
+            .map(|status| {
+                let wav = st.dictate_run.take().map(|r| r.wav_path);
+                st.native_dictation = None;
+                sync_dictation(&mut st);
+                let msg = format!("dictation recorder exited early ({status})");
+                st.problem = Some(msg.clone());
+                update_pids(&mut st);
+                write_live(&st);
+                write_dictation_state(&st);
+                (wav, msg)
+            });
         if vox_due(&st).is_some_and(|t| Instant::now() >= t) {
             recompute_mic(&mut st);
         }
@@ -2139,6 +3017,12 @@ fn ticker(d: Shared) {
         }
         if screen_died {
             stop_screen(&d);
+        }
+        if let Some((wav, msg)) = dictate_died {
+            if let Some(p) = wav {
+                let _ = std::fs::remove_file(p);
+            }
+            notify("Dictation", &msg, "dialog-error");
         }
         if dnd {
             let d = d.clone();
@@ -2478,10 +3362,33 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 }
             }
             Request::Rescan => {
+                {
+                    let mut st = d.lock();
+                    st.stt_backend = crate::stt::resolve_backend(&st.cfg)
+                        .kind()
+                        .map(String::from);
+                    sync_dictation(&mut st);
+                    write_dictation_state(&st);
+                    refresh(&mut st);
+                }
                 rescan(&d);
                 rescan_history(&d);
                 Reply::ok()
             }
+            Request::CopyText { text } => {
+                if text.len() > MAX_COPY_BYTES {
+                    Reply::err("text is too large to copy")
+                } else {
+                    reply_of(deliver_clipboard(&d, &text).map(|()| "copied".into()))
+                }
+            }
+            Request::DictateStart => reply_of(dictate_start(&d)),
+            Request::DictateStop => reply_of(dictate_stop(&d)),
+            Request::DictateCancel => reply_of(dictate_cancel(&d)),
+            Request::DictateToggle => reply_of(dictate_toggle(&d)),
+            Request::DictateCopy { id } => reply_of(dictate_copy(&d, &id)),
+            Request::DictatePaste { id } => reply_of(dictate_paste(&d, &id)),
+            Request::DictateToggleHistory => reply_of(dictate_toggle_history(&d)),
             Request::Progress {
                 dir,
                 done,
@@ -2537,6 +3444,7 @@ fn recover(d: &Shared) {
     for pgid in [
         live.meeting_pgid,
         live.screen_pgid,
+        live.dictate_pgid,
         live.transcribe_pgid,
         live.brief_pgid,
     ]
@@ -2545,6 +3453,9 @@ fn recover(d: &Shared) {
     .chain(live.other_pgids)
     {
         proc::end_group(pgid);
+    }
+    if let Some(wav) = &live.dictate_wav {
+        let _ = std::fs::remove_file(wav);
     }
     for path in &live.saving {
         let _ = std::fs::remove_file(normalized(Path::new(path)));
@@ -2579,6 +3490,7 @@ fn wind_down(d: &Shared, sig: i32) {
     std::thread::scope(|s| {
         s.spawn(|| end_meeting(d));
         s.spawn(|| end_screen(d, Duration::from_secs(5)));
+        s.spawn(|| end_dictate(d));
     });
     // Recorders that other threads are starting or stopping.
     let until = Instant::now() + SHUTDOWN_WAIT;
@@ -2590,6 +3502,7 @@ fn wind_down(d: &Shared, sig: i32) {
                 .unwrap_or_else(|e| e.into_inner().0);
     }
     let late = st.meeting.is_some();
+    let late_dictate = st.dictate_run.is_some() || st.dictate_transcribing.is_some();
     let direct = st.direct.take();
     let brief_direct = st.brief_direct.take();
     let saving: Vec<(PathBuf, Option<i32>)> = st
@@ -2601,6 +3514,9 @@ fn wind_down(d: &Shared, sig: i32) {
     if late {
         // One that was starting when the signal came.
         end_meeting(d);
+    }
+    if late_dictate {
+        end_dictate(d);
     }
     if let Some((_, mut t)) = direct {
         t.stop(Sig::Term, Duration::from_secs(2));
@@ -2688,6 +3604,14 @@ pub fn run() -> Result<i32> {
     }
     let queue = load_queue();
     let brief_queue = load_brief_queue();
+    let stt_backend = crate::stt::resolve_backend(&cfg).kind().map(String::from);
+    let (dictate_history_enabled, dictate_history_paused) =
+        load_dictate_history_prefs(cfg.dictate.history, cfg_error.is_some());
+    let initial_dictation = if stt_backend.is_some() && stt_backend.as_deref() != Some("voxtype") {
+        Dictation::Idle
+    } else {
+        Dictation::Stopped
+    };
     let d: Shared = Arc::new(Daemon {
         state: Mutex::new(State {
             cfg,
@@ -2699,7 +3623,16 @@ pub fn run() -> Result<i32> {
             retiring: vec![],
             inflight: 0,
             closing: false,
-            dictation: Dictation::Stopped,
+            dictation: initial_dictation,
+            vox_dictation: Dictation::Stopped,
+            native_dictation: None,
+            dictate_run: None,
+            dictate_transcribing: None,
+            dictate_seq: 0,
+            dictate_starting: false,
+            stt_backend: stt_backend.clone(),
+            dictate_history_enabled,
+            dictate_history_paused,
             mic: vec![],
             mic_known: false,
             vox_since: None,
@@ -2733,7 +3666,10 @@ pub fn run() -> Result<i32> {
         history_watched: AtomicBool::new(false),
         looking: Mutex::new(()),
         looking_brief: Mutex::new(()),
+        #[cfg(target_os = "linux")]
+        clipboard: crate::clipboard::Clipboard::start(),
     });
+    write_dictation_state(&d.lock());
     #[cfg(unix)]
     on_stop(&d, set);
     #[cfg(windows)]
@@ -2780,9 +3716,10 @@ pub fn run() -> Result<i32> {
         std::thread::spawn(move || {
             crate::voxwatch::watch(|state| {
                 let mut st = d.lock();
-                let changed = st.dictation != state;
+                st.vox_dictation = state;
+                let changed = sync_dictation(&mut st);
                 if changed {
-                    st.dictation = state;
+                    write_dictation_state(&st);
                     recompute_mic(&mut st);
                     refresh(&mut st);
                     if vox_due(&st).is_some() {

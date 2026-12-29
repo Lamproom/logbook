@@ -21,6 +21,12 @@ fn report(req: Request) {
     let _ = logbook_core::protocol::request_within(&req, Duration::from_secs(2));
 }
 
+/// True when `cmd` is the legacy default `["voxtype", "transcribe"]`, which
+/// routes through `stt::resolve_backend` when another backend is configured.
+pub(crate) fn uses_legacy_default_command(cmd: &[String]) -> bool {
+    cmd.len() == 2 && cmd[0] == "voxtype" && cmd[1] == "transcribe"
+}
+
 /// Runs the transcriber on one file and returns what it printed.
 fn transcribe_file(cmd: &[String], file: &Path) -> Result<String> {
     let (prog, args) = cmd
@@ -206,6 +212,16 @@ pub fn rerender(dir: &Path) -> Result<bool> {
 
 fn work(dir: &Path, key: &str) -> Result<PathBuf> {
     let (cfg, _) = Config::load();
+    let stt = crate::stt::resolve_backend(&cfg);
+    let use_stt = uses_legacy_default_command(&cfg.transcribe.command)
+        && !matches!(stt, crate::stt::ResolvedStt::Voxtype);
+    let transcribe_seg = |wav: &Path| -> Result<String> {
+        if use_stt {
+            crate::stt::transcribe_wav(&cfg, wav)
+        } else {
+            transcribe_file(&cfg.transcribe.command, wav)
+        }
+    };
     // Chunks whose recorder never closed them (killed, power lost).
     let mut unsized_chunks = vec![];
     let chunks: Vec<(PathBuf, f64)> = library::chunks(dir)
@@ -254,10 +270,10 @@ fn work(dir: &Path, key: &str) -> Result<PathBuf> {
         let text = if seg.secs() < 0.5 {
             String::new()
         } else if seg.whole && !unsized_chunks.contains(&seg.chunk) {
-            transcribe_file(&cfg.transcribe.command, &seg.chunk)?
+            transcribe_seg(&seg.chunk)?
         } else {
             media::slice_wav(&seg.chunk, seg.from, seg.to, &tmp)?;
-            let r = transcribe_file(&cfg.transcribe.command, &tmp);
+            let r = transcribe_seg(&tmp);
             let _ = std::fs::remove_file(&tmp);
             r?
         };
@@ -288,13 +304,17 @@ fn work(dir: &Path, key: &str) -> Result<PathBuf> {
         total_secs,
     });
 
-    let transcriber = cfg.transcribe.command.first().map(|p| {
-        Path::new(p)
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .into_owned()
-    });
+    let transcriber = if use_stt {
+        Some(stt.label())
+    } else {
+        cfg.transcribe.command.first().map(|p| {
+            Path::new(p)
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned()
+        })
+    };
     let cached = CachedTranscript {
         transcriber: transcriber.clone().unwrap_or_default(),
         chunks: chunks.len() as u32,
@@ -470,5 +490,18 @@ mod tests {
         assert!(md.contains("header says 7 seconds"), "{md}");
         assert!(md.contains("header says 20 seconds"), "{md}");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn recognizes_legacy_default_command() {
+        assert!(uses_legacy_default_command(&[
+            "voxtype".into(),
+            "transcribe".into()
+        ]));
+        assert!(!uses_legacy_default_command(&[
+            "whisper-cli".into(),
+            "-f".into()
+        ]));
+        assert!(!uses_legacy_default_command(&["voxtype".into()]));
     }
 }

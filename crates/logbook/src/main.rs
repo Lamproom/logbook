@@ -16,16 +16,23 @@ mod capture;
 #[cfg(target_os = "linux")]
 mod cfgwatch;
 mod cli;
+#[cfg(target_os = "linux")]
+mod clipboard;
 mod daemon;
 #[cfg(target_os = "macos")]
 mod macmic;
 mod micwatch;
 #[cfg(not(target_os = "linux"))]
 mod native;
+mod notify;
+#[cfg(target_os = "linux")]
+mod paste;
 mod proc;
 #[cfg(target_os = "linux")]
 mod pw;
 mod queue;
+mod screen;
+mod stt;
 mod transcribe;
 #[cfg(target_os = "linux")]
 mod voxwatch;

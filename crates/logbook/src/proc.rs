@@ -211,6 +211,19 @@ impl Owned {
     /// Asks the group to end with `sig`, waits up to `grace`, then kills
     /// it. Returns the leader's exit status when it had one.
     pub fn stop(&mut self, sig: Sig, grace: Duration) -> Option<ExitStatus> {
+        #[cfg(windows)]
+        {
+            use std::io::Write;
+            if let Some(mut stdin) = self.child.stdin.take() {
+                let _ = stdin.write_all(b"q\n");
+                let _ = stdin.flush();
+                drop(stdin);
+                if let Some(s) = self.wait_within(grace) {
+                    self.signal(Sig::Kill);
+                    return Some(s);
+                }
+            }
+        }
         self.signal(sig);
         let status = self.wait_within(grace);
         // Anything the leader started that is still in the group.
@@ -438,8 +451,8 @@ pub fn output(program: &str, args: &[&str], timeout: Duration) -> Option<String>
     }
 }
 
-/// Starts a fire-and-forget helper (notify-send, xdg-open) and reaps it.
-#[cfg(unix)]
+/// Starts a fire-and-forget helper (osascript) and reaps it.
+#[cfg(target_os = "macos")]
 pub fn detach(program: &str, args: &[&str]) {
     let child = command(program)
         .args(args)

@@ -45,6 +45,17 @@ pub fn watch(send: impl Fn(Option<Seen>) + 'static) {
     crate::macmic::watch(send)
 }
 
+/// Default PipeWire audio sink name, when available.
+#[cfg(target_os = "linux")]
+pub fn default_sink() -> Option<String> {
+    crate::pw::default_sink()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn default_sink() -> Option<String> {
+    None
+}
+
 /// The apps holding a microphone. `ours` are Logbook's recorders' pids;
 /// `dictating` is whether voxtype says it listens or types.
 #[cfg(target_os = "linux")]

@@ -24,7 +24,8 @@ Usage:
   logbook mark [--kind K] [--at S] [NOTE...]
                                       mark this moment with an optional tag and aside
   logbook mark --prompt [--center]    open the anchored quick-note popover
-  logbook dictate                     start or stop voxtype dictation
+  logbook dictate [toggle|start|stop|cancel|status]
+                                      dictate via the configured STT backend
   logbook queue <dir>                 queue a meeting folder for a transcript
   logbook transcribe <dir>            transcribe a meeting folder now
   logbook brief [dir|latest]          generate brief.md + brief.json (preserves raw)
@@ -57,8 +58,8 @@ const DIRECT: &str = if cfg!(windows) {
     "under lowprio"
 };
 
-/// The drawer, dictation, screen capture and the Linux desktop's helpers
-/// (systemd, swaync, waybar, Hyprland) are Linux only for now.
+/// The drawer and the Linux desktop's helpers (systemd, swaync, waybar,
+/// compositor IPC) are Linux only for now.
 const LINUX: bool = cfg!(target_os = "linux");
 
 fn flag(args: &[String], name: &str) -> bool {
@@ -269,16 +270,22 @@ pub fn run(args: &[String]) -> Result<i32> {
             say_ensuring(Request::Mark { note, kind, at })
         }
         Some("dictate") => {
-            if !LINUX {
-                return Err(anyhow!(
-                    "dictation is not on this platform yet (voxtype runs on Linux)"
-                ));
+            let (wlist, _) = parse_opts("dictate", rest, false)?;
+            let action = wlist.first().copied().unwrap_or("toggle");
+            match action {
+                "toggle" => say_ensuring(Request::DictateToggle),
+                "start" => say_ensuring(Request::DictateStart),
+                "stop" => say_ensuring(Request::DictateStop),
+                "cancel" => say_ensuring(Request::DictateCancel),
+                "status" => {
+                    let s = snapshot_ensuring()?;
+                    println!("{}", s.dictation.as_str());
+                    Ok(0)
+                }
+                other => Err(anyhow!(
+                    "unknown dictate action `{other}` (use toggle, start, stop, cancel, or status)"
+                )),
             }
-            let s = std::process::Command::new("voxtype")
-                .args(["record", "toggle"])
-                .status()
-                .map_err(|e| anyhow!("cannot run voxtype: {e}"))?;
-            Ok(s.code().unwrap_or(1))
         }
         Some("queue") => {
             let (wlist, _) = parse_opts("queue", rest, false)?;
@@ -605,12 +612,55 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Asks for a region: Lineside's picker when it is installed (two clicks on
-/// a frozen screen, Space for a window, Tab for a monitor), else slurp.
-/// Both print `X,Y WxH`. `None` when the user cancelled.
-fn region() -> Result<Option<String>> {
-    if let Some(lineside) = paths::which("lineside") {
-        let out = std::process::Command::new(lineside)
+/// Chooses the region picker honoring `screen.picker` (`auto`, `lineside`, or
+/// `slurp`).
+pub(crate) fn resolve_picker(
+    configured: &str,
+    has_lineside: bool,
+    has_slurp: bool,
+) -> Result<&'static str> {
+    match configured.trim().to_ascii_lowercase().as_str() {
+        "auto" | "" => {
+            if has_lineside {
+                Ok("lineside")
+            } else if has_slurp {
+                Ok("slurp")
+            } else {
+                Err(anyhow!(
+                    "no region picker found (install lineside or slurp)"
+                ))
+            }
+        }
+        "lineside" => {
+            if has_lineside {
+                Ok("lineside")
+            } else {
+                Err(anyhow!("lineside is not installed"))
+            }
+        }
+        "slurp" => {
+            if has_slurp {
+                Ok("slurp")
+            } else {
+                Err(anyhow!("slurp is not installed"))
+            }
+        }
+        other => Err(anyhow!(
+            "unknown screen.picker `{other}` (use auto, lineside, or slurp)"
+        )),
+    }
+}
+
+/// Asks for a region honoring `screen.picker`. Both `lineside pick` and
+/// `slurp` print `X,Y WxH`. `None` when the user cancelled.
+fn region(picker: &str) -> Result<Option<String>> {
+    let chosen = resolve_picker(
+        picker,
+        paths::which("lineside").is_some(),
+        paths::which("slurp").is_some(),
+    )?;
+    if chosen == "lineside" {
+        let out = std::process::Command::new("lineside")
             .args([
                 "pick",
                 "--prompt",
@@ -649,7 +699,6 @@ fn region() -> Result<Option<String>> {
 fn start_known(w: What, known_snap: Option<&Snapshot>) -> Result<i32> {
     let geometry = match w {
         What::Meeting => None,
-        // The daemon says screen capture is not on this platform yet.
         What::Screen if !LINUX => None,
         What::Screen => {
             let owned_snap;
@@ -664,12 +713,13 @@ fn start_known(w: What, known_snap: Option<&Snapshot>) -> Result<i32> {
                 println!("already recording the screen");
                 return Ok(0);
             }
-            match region() {
+            let (cfg, _) = Config::load();
+            match region(&cfg.screen.picker) {
                 Ok(Some(g)) => Some(g),
                 Ok(None) => return Ok(0),
                 Err(e) => {
                     // A key bind has no terminal to say it in.
-                    crate::daemon::notify(
+                    crate::notify::send_blocking(
                         "Recording did not start",
                         &format!("{e:#}"),
                         "dialog-error",
@@ -860,9 +910,34 @@ fn copy(dir: Option<&str>, args: &[String]) -> Result<i32> {
     Ok(0)
 }
 
-/// Puts text on the clipboard: `wl-copy` on Linux, `pbcopy` on macOS.
-#[cfg(unix)]
+/// Puts text on the clipboard: prefers the daemon's native Wayland owner on
+/// Linux (falling back to `wl-copy` if unreachable), `pbcopy` on macOS, and
+/// Win32 clipboard on Windows.
 fn to_clipboard(text: &[u8]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    {
+        if text.len() <= logbook_core::protocol::MAX_COPY_BYTES {
+            if let Ok(s) = std::str::from_utf8(text) {
+                let req = Request::CopyText {
+                    text: s.to_string(),
+                };
+                if let Ok(Some(r)) =
+                    logbook_core::protocol::request_if_running(&req, Duration::from_secs(3))
+                {
+                    if r.ok {
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    to_clipboard_tool(text)
+}
+
+/// Puts text on the clipboard via platform helper (`wl-copy` on Linux,
+/// `pbcopy` on macOS).
+#[cfg(unix)]
+pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
     let tool = if cfg!(target_os = "macos") {
         "pbcopy"
     } else {
@@ -886,7 +961,7 @@ fn to_clipboard(text: &[u8]) -> Result<()> {
 
 /// Puts text on the Windows clipboard as Unicode text.
 #[cfg(windows)]
-fn to_clipboard(text: &[u8]) -> Result<()> {
+pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
@@ -975,23 +1050,26 @@ fn status(json: bool) -> Result<i32> {
     for x in &s.saving {
         row("saving", &paths::tilde(Path::new(&x.path)));
     }
+    let stt_label = s.stt_backend.as_deref().unwrap_or("none");
     row(
         "dictation",
-        match s.dictation {
-            Dictation::Stopped if !LINUX => "not on this platform yet",
-            Dictation::Stopped => "voxtype is not running",
-            Dictation::Idle => "ready",
-            Dictation::Recording => "listening",
-            Dictation::Transcribing => "typing",
+        &match s.dictation {
+            Dictation::Stopped if stt_label == "voxtype" => "voxtype is not running".to_string(),
+            Dictation::Stopped => "no STT backend available".to_string(),
+            Dictation::Idle => format!("ready ({stt_label})"),
+            Dictation::Recording => format!("listening ({stt_label})"),
+            Dictation::Transcribing => format!("transcribing ({stt_label})"),
         },
     );
     let h = &s.history;
     row(
         "history",
-        &if !h.known && !LINUX {
-            "not on this platform yet".to_string()
-        } else if !h.known {
-            "unknown (needs voxtype 1.3 or newer)".to_string()
+        &if !h.known {
+            if stt_label == "voxtype" {
+                "unknown (needs voxtype 1.3 or newer)".to_string()
+            } else {
+                "not loaded yet".to_string()
+            }
         } else {
             let kept = match h.count {
                 1 => "1 dictation kept".to_string(),
@@ -1004,7 +1082,8 @@ fn status(json: bool) -> Result<i32> {
             } else {
                 "on"
             };
-            format!("{state} \u{b7} {kept}")
+            let src = if h.native { "native" } else { "voxtype" };
+            format!("{state} ({src}) \u{b7} {kept}")
         },
     );
     if !s.mic_known {
@@ -1097,6 +1176,7 @@ fn check(ok: Option<bool>, what: &str, detail: &str) {
 }
 
 fn doctor() -> Result<i32> {
+    FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
     let (cfg, err) = Config::load();
     match err {
         Some(e) => {
@@ -1127,57 +1207,145 @@ fn doctor() -> Result<i32> {
             check(None, what, &format!("not on this platform yet; {why}"));
         }
     }
-    let tools: &[(&str, &str, bool)] = if LINUX {
-        &[
-            ("pw-record", "records meetings", true),
-            ("wf-recorder", "records the screen", true),
-            (
-                "slurp",
-                "picks the screen region",
-                paths::which("lineside").is_none(),
-            ),
-            ("lineside", "picks the screen region in two clicks", false),
-            (
+    if LINUX {
+        match paths::which("pw-record") {
+            Some(_) => check(Some(true), "pw-record", "records meetings"),
+            None => check(Some(false), "pw-record", "not found; it records meetings"),
+        }
+        match crate::screen::resolve(&cfg) {
+            Ok(b) => check(Some(true), "screen recorder", b.name()),
+            Err(e) => check(Some(false), "screen recorder", &format!("{e:#}")),
+        }
+        match resolve_picker(
+            &cfg.screen.picker,
+            paths::which("lineside").is_some(),
+            paths::which("slurp").is_some(),
+        ) {
+            Ok(p) => check(Some(true), "screen picker", p),
+            Err(e) => check(Some(false), "screen picker", &format!("{e:#}")),
+        }
+        match paths::which("ffmpeg") {
+            Some(_) => check(Some(true), "ffmpeg", "normalizes capture loudness"),
+            None => check(
+                None,
                 "ffmpeg",
-                "normalizes a capture's loudness",
-                cfg.screen.loudnorm,
+                "not found; loudness pass skipped (optional)",
             ),
-            ("swaync-client", "do not disturb while recording", false),
-            (
-                "notify-send",
-                "says when a recording or transcript is saved",
-                false,
+        }
+        match paths::which("swaync-client") {
+            Some(_) => check(
+                Some(true),
+                "swaync-client",
+                "do not disturb while recording",
             ),
-            ("wl-copy", "copies transcripts", false),
-            (
-                "pactl",
-                "finds the speakers' monitor for screen audio",
-                cfg.screen.audio == "monitor",
-            ),
-        ]
-    } else if cfg!(target_os = "macos") {
-        &[("pbcopy", "copies transcripts", false)]
-    } else {
-        &[]
-    };
-    for &(tool, why, needed) in tools {
-        match paths::which(tool) {
-            Some(_) => check(Some(true), tool, why),
-            None if needed => {
-                check(Some(false), tool, &format!("not found; it {why}"));
+            None => check(None, "swaync-client", "not found (optional)"),
+        }
+        #[cfg(target_os = "linux")]
+        match crate::clipboard::probe() {
+            Some(proto) => check(Some(true), "clipboard", &format!("native ({proto})")),
+            None if paths::which("wl-copy").is_some() => {
+                check(Some(true), "clipboard", "wl-copy fallback")
             }
-            None => check(None, tool, &format!("not found; it {why}")),
+            None => check(
+                None,
+                "clipboard",
+                "no Wayland data-control protocol or wl-copy (optional)",
+            ),
+        }
+        check(
+            None,
+            "notifications",
+            if paths::which("notify-send").is_some() {
+                "native D-Bus org.freedesktop.Notifications (notify-send fallback available)"
+            } else {
+                "native D-Bus org.freedesktop.Notifications"
+            },
+        );
+    } else if cfg!(target_os = "macos") {
+        match paths::which("pbcopy") {
+            Some(_) => check(Some(true), "pbcopy", "copies transcripts"),
+            None => check(None, "pbcopy", "not found; it copies transcripts"),
+        }
+        match crate::screen::resolve(&cfg) {
+            Ok(b) => check(Some(true), "screen recorder", b.name()),
+            Err(e) => check(None, "screen recorder", &format!("{e:#} (optional)")),
+        }
+    } else {
+        match crate::screen::resolve(&cfg) {
+            Ok(b) => check(Some(true), "screen recorder", b.name()),
+            Err(e) => check(None, "screen recorder", &format!("{e:#} (optional)")),
         }
     }
-    match cfg.transcribe.command.first() {
-        Some(t) if paths::which(t).is_some() => {
-            check(Some(true), "transcriber", &cfg.transcribe.command.join(" "))
+    let stt = crate::stt::resolve_backend(&cfg);
+    match &stt {
+        crate::stt::ResolvedStt::Cmd(cmd) => {
+            check(Some(true), "stt backend", &cmd.join(" "));
         }
-        Some(t) => {
-            check(Some(false), "transcriber", &format!("{t} not found"));
+        crate::stt::ResolvedStt::Http {
+            url, api_key_env, ..
+        } => {
+            let no_query = url.split(['?', '#']).next().unwrap_or(url);
+            let safe_url = match no_query.split_once("://") {
+                Some((scheme, rest)) => match rest.rsplit_once('@') {
+                    Some((_, host)) => format!("{scheme}://[REDACTED]@{host}"),
+                    None => no_query.to_string(),
+                },
+                None => no_query.to_string(),
+            };
+            if let Some(var) = api_key_env {
+                let present = std::env::var(var)
+                    .ok()
+                    .is_some_and(|v| !v.trim().is_empty());
+                if present {
+                    check(
+                        Some(true),
+                        "stt backend",
+                        &format!("http ({safe_url}, key ${var} set)"),
+                    );
+                } else {
+                    check(
+                        Some(false),
+                        "stt backend",
+                        &format!("http ({safe_url}, env var ${var} is not set in this shell)"),
+                    );
+                }
+            } else {
+                check(Some(true), "stt backend", &format!("http ({safe_url})"));
+            }
         }
-        None => {
-            check(Some(false), "transcriber", "transcribe.command is empty");
+        crate::stt::ResolvedStt::Voxtype => {
+            check(Some(true), "stt backend", "voxtype");
+        }
+        crate::stt::ResolvedStt::Unavailable(why) => {
+            check(Some(false), "stt backend", why);
+        }
+    }
+    let use_stt = crate::transcribe::uses_legacy_default_command(&cfg.transcribe.command)
+        && !matches!(stt, crate::stt::ResolvedStt::Voxtype);
+    if use_stt {
+        match &stt {
+            crate::stt::ResolvedStt::Unavailable(why) => {
+                check(Some(false), "transcriber", why);
+            }
+            other => {
+                check(
+                    Some(true),
+                    "transcriber",
+                    &format!("{} (via stt backend)", other.label()),
+                );
+            }
+        }
+    } else {
+        match cfg.transcribe.command.first() {
+            Some(t) if paths::which(t).is_some() => {
+                check(Some(true), "transcriber", &cfg.transcribe.command.join(" "))
+            }
+            Some(t) => {
+                check(Some(false), "transcriber", &format!("{t} not found"));
+            }
+            None => {
+                check(Some(false), "transcriber", "transcribe.command is empty");
+            }
         }
     }
     match cfg.brief.command.first() {
@@ -1216,21 +1384,22 @@ fn doctor() -> Result<i32> {
             },
         );
     }
-    match logbook_core::paths::voxtype_dir() {
-        _ if !LINUX => {}
-        Some(d) => {
-            let s = logbook_core::voxtype::read(&d);
-            check(
-                (s != Dictation::Stopped).then_some(true),
-                "voxtype",
-                if s == Dictation::Stopped {
-                    "the daemon is not running; dictation stays dark"
-                } else {
-                    "dictation lights the lamp"
-                },
-            );
+    if LINUX && matches!(stt, crate::stt::ResolvedStt::Voxtype) {
+        match logbook_core::paths::voxtype_dir() {
+            Some(d) => {
+                let s = logbook_core::voxtype::read(&d);
+                check(
+                    (s != Dictation::Stopped).then_some(true),
+                    "voxtype",
+                    if s == Dictation::Stopped {
+                        "the daemon is not running; dictation stays dark"
+                    } else {
+                        "dictation lights the lamp"
+                    },
+                );
+            }
+            None => check(None, "voxtype", "no runtime dir to read"),
         }
-        None => check(None, "voxtype", "no runtime dir to read"),
     }
     match yard::snapshot() {
         Some(s) => {
@@ -1304,6 +1473,17 @@ fn doctor() -> Result<i32> {
                 )
             },
         );
+        if LINUX {
+            match &s.default_sink {
+                Some(sink) => check(Some(true), "default sink", sink),
+                None if paths::which("pactl").is_some() => check(
+                    None,
+                    "default sink",
+                    "not reported yet (pactl fallback available)",
+                ),
+                None => check(None, "default sink", "not reported yet"),
+            }
+        }
     }
     if LINUX {
         linux_desktop();
@@ -1322,9 +1502,7 @@ fn doctor() -> Result<i32> {
 }
 
 /// What Logbook does only on Linux for now, and what stands in for it.
-const NOT_YET: [(&str, &str); 5] = [
-    ("screen", "Linux records it with wf-recorder"),
-    ("dictation", "voxtype runs on Linux"),
+const NOT_YET: [(&str, &str); 3] = [
     (
         "drawer",
         "`logbook status` and `logbook list` show the same",
@@ -1528,5 +1706,17 @@ WantedBy=graphical-session.target
         assert_eq!(pos, ["keep", "fallback"]);
         assert_eq!(opt_value(&kv, "--kind").as_deref(), Some("decision"));
         assert_eq!(opt_value(&kv, "--at").as_deref(), Some("42.5"));
+    }
+
+    #[test]
+    fn resolves_screen_picker_preference() {
+        assert_eq!(resolve_picker("auto", true, true).unwrap(), "lineside");
+        assert_eq!(resolve_picker("auto", false, true).unwrap(), "slurp");
+        assert!(resolve_picker("auto", false, false).is_err());
+        assert_eq!(resolve_picker("lineside", true, true).unwrap(), "lineside");
+        assert!(resolve_picker("lineside", false, true).is_err());
+        assert_eq!(resolve_picker("slurp", true, true).unwrap(), "slurp");
+        assert!(resolve_picker("slurp", true, false).is_err());
+        assert!(resolve_picker("bogus", true, true).is_err());
     }
 }

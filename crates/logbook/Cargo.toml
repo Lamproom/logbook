@@ -32,7 +32,18 @@ cpal = "0.18"
 # Who has the mic on macOS: Core Audio's process objects.
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2-core-audio = { version = "0.3", default-features = false, features = ["std", "AudioHardware"] }
+ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }
 
-# PipeWire is the Linux backend for who has the mic.
+# HTTP STT backends share TLS setup with Layover.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+
+# PipeWire is the Linux backend for who has the mic and default sink metadata.
+# Wayland and D-Bus provide native clipboard, paste, and notifications on Linux.
 [target.'cfg(target_os = "linux")'.dependencies]
 pipewire = "0.10"
+wayland-client = "0.31"
+wayland-protocols = { version = "0.32", features = ["client", "staging"] }
+wayland-protocols-wlr = { version = "0.3", features = ["client"] }
+wayland-protocols-misc = { version = "0.3", features = ["client"] }
+zbus = { version = "6", default-features = false, features = ["default-rt"] }

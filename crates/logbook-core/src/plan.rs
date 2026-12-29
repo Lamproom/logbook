@@ -370,7 +370,8 @@ pub fn tidy(text: &str) -> String {
     text.lines()
         .map(str::trim)
         .filter(|l| {
-            !(l.starts_with("Loading audio file:")
+            !(l.starts_with("read_audio_data:")
+                || l.starts_with("Loading audio file:")
                 || l.starts_with("Audio format:")
                 || (l.starts_with("Processing ") && l.contains(" samples (") && l.ends_with("...")))
         })

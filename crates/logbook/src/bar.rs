@@ -67,7 +67,7 @@ fn tooltip(s: &Snapshot) -> String {
     }
     match s.dictation {
         Dictation::Recording => t.push("Dictating: release the key to type it".into()),
-        Dictation::Transcribing => t.push("voxtype is typing what you said".into()),
+        Dictation::Transcribing => t.push("Transcribing dictation".into()),
         _ => {}
     }
     if let Some(j) = s.running_job() {

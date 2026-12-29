@@ -10,6 +10,8 @@ pub struct Config {
     pub meeting: MeetingConfig,
     pub screen: ScreenConfig,
     pub transcribe: TranscribeConfig,
+    pub stt: SttConfig,
+    pub dictate: DictateConfig,
     pub brief: BriefConfig,
     pub timetable: TimetableConfig,
     pub mic: MicConfig,
@@ -82,6 +84,10 @@ impl Default for MeetingConfig {
 pub struct ScreenConfig {
     /// Captures go here as `recording-YYYYmmdd-HHMMSS.mp4`.
     pub dir: String,
+    /// `auto`, `gpu-screen-recorder`, `wf-recorder`, or `ffmpeg`.
+    pub backend: String,
+    /// `auto`, `lineside`, or `slurp`.
+    pub picker: String,
     /// `monitor` records what the default output plays, `none` records no
     /// sound, anything else is a PipeWire source name.
     pub audio: String,
@@ -95,9 +101,73 @@ impl Default for ScreenConfig {
     fn default() -> Self {
         ScreenConfig {
             dir: "~/Videos".into(),
+            backend: "auto".into(),
+            picker: "auto".into(),
             audio: "monitor".into(),
             loudnorm: true,
             dnd: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct SttConfig {
+    /// `auto`, `cmd`, `http`, or `voxtype`.
+    pub backend: String,
+    /// Local GGML model path used by the default `whisper-cli` command.
+    pub model: String,
+    /// Spoken language code passed to the backend.
+    pub language: String,
+    /// Custom command when `backend` resolves to `cmd`; the WAV path is
+    /// appended. Empty builds the default `whisper-cli` invocation.
+    pub command: Vec<String>,
+    /// OpenAI-compatible `/v1/audio/transcriptions` endpoint URL.
+    pub url: Option<String>,
+    /// Environment variable name holding the Bearer token for `url`.
+    pub api_key_env: Option<String>,
+}
+
+impl Default for SttConfig {
+    fn default() -> Self {
+        SttConfig {
+            backend: "auto".into(),
+            model: "~/.local/share/logbook/models/ggml-base.en.bin".into(),
+            language: "en".into(),
+            command: vec![],
+            url: None,
+            api_key_env: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+pub struct DictateConfig {
+    /// `paste` or `clipboard`.
+    pub delivery: String,
+    /// Safety cap in seconds for one dictation recording.
+    pub max_secs: u64,
+    /// Record native dictations in `~/.local/share/logbook/dictation-history.jsonl`.
+    pub history: bool,
+    /// Window app IDs that receive `Ctrl+Shift+V` instead of `Ctrl+V`.
+    pub terminal_classes: Vec<String>,
+}
+
+impl Default for DictateConfig {
+    fn default() -> Self {
+        DictateConfig {
+            delivery: "paste".into(),
+            max_secs: 60,
+            history: true,
+            terminal_classes: vec![
+                "kitty".into(),
+                "float-term".into(),
+                "foot".into(),
+                "Alacritty".into(),
+                "org.wezfurlong.wezterm".into(),
+                "com.mitchellh.ghostty".into(),
+            ],
         }
     }
 }
@@ -314,6 +384,10 @@ impl Config {
         crate::paths::expand(&self.screen.dir)
     }
 
+    pub fn stt_model_path(&self) -> std::path::PathBuf {
+        crate::paths::expand(&self.stt.model)
+    }
+
     /// Whether a mic user is on the ignore list.
     pub fn ignored(&self, binary: &str, app: &str) -> bool {
         self.mic.ignore.iter().any(|i| {
@@ -383,5 +457,53 @@ mod tests {
         assert_eq!(c.brief.sync_notes[0].match_pattern, "*Cutover*");
         assert!(c.brief.sync_notes[0].auto_append);
         assert!(Config::parse("[brief]\nenable = true\n").is_err());
+    }
+
+    #[test]
+    fn reads_screen_stt_and_dictate_config_and_rejects_typos() {
+        let def = Config::default();
+        assert_eq!(def.screen.backend, "auto");
+        assert_eq!(def.screen.picker, "auto");
+        assert_eq!(def.stt.backend, "auto");
+        assert_eq!(
+            def.stt.model,
+            "~/.local/share/logbook/models/ggml-base.en.bin"
+        );
+        assert_eq!(def.stt.language, "en");
+        assert!(def.stt.command.is_empty());
+        assert_eq!(def.stt.url, None);
+        assert_eq!(def.stt.api_key_env, None);
+        assert_eq!(def.dictate.delivery, "paste");
+        assert_eq!(def.dictate.max_secs, 60);
+        assert!(def.dictate.history);
+        assert!(def.dictate.terminal_classes.iter().any(|c| c == "kitty"));
+
+        let c = Config::parse(
+            "[screen]\nbackend = \"gpu-screen-recorder\"\npicker = \"lineside\"\n\
+             [stt]\nbackend = \"http\"\nmodel = \"~/models/custom.bin\"\nlanguage = \"fr\"\n\
+             command = [\"whisper-cli\", \"-f\"]\nurl = \"http://localhost:8080/v1/audio/transcriptions\"\n\
+             api_key_env = \"STT_KEY\"\n\
+             [dictate]\ndelivery = \"clipboard\"\nmax_secs = 120\nhistory = false\n\
+             terminal_classes = [\"foot\"]\n",
+        )
+        .unwrap();
+        assert_eq!(c.screen.backend, "gpu-screen-recorder");
+        assert_eq!(c.screen.picker, "lineside");
+        assert_eq!(c.stt.backend, "http");
+        assert_eq!(c.stt.language, "fr");
+        assert_eq!(c.stt.command, vec!["whisper-cli", "-f"]);
+        assert_eq!(
+            c.stt.url.as_deref(),
+            Some("http://localhost:8080/v1/audio/transcriptions")
+        );
+        assert_eq!(c.stt.api_key_env.as_deref(), Some("STT_KEY"));
+        assert_eq!(c.dictate.delivery, "clipboard");
+        assert_eq!(c.dictate.max_secs, 120);
+        assert!(!c.dictate.history);
+        assert_eq!(c.dictate.terminal_classes, vec!["foot"]);
+
+        assert!(Config::parse("[stt]\nunknown = 1\n").is_err());
+        assert!(Config::parse("[dictate]\nmax = 30\n").is_err());
+        assert!(Config::parse("[screen]\nrecorder = \"wf-recorder\"\n").is_err());
     }
 }

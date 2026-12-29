@@ -144,11 +144,20 @@ logbook setup --systemd   # the Switchyard task and a user service
 logbook doctor
 ```
 
-`pw-record` ships with PipeWire. Transcripts use
-[voxtype](https://voxtype.io) (`voxtype transcribe`) unless you point
-`transcribe.command` somewhere else; dictation needs voxtype's daemon, and
-the Dictations tab voxtype 1.3 or newer.
-[swaync](https://github.com/ErikReider/SwayNotificationCenter) is optional.
+`pw-record` ships with PipeWire. [swaync](https://github.com/ErikReider/SwayNotificationCenter) is optional.
+
+Screen captures use `gpu-screen-recorder` (default on Linux when installed),
+`wf-recorder`, or `ffmpeg`, with region selection via `lineside` or `slurp`
+(`[screen].backend` and `[screen].picker`). Speech-to-text for both dictation
+and meeting transcripts is configured under `[stt]` (`whisper-cli`, a custom
+command, an OpenAI-compatible HTTP endpoint, or optional `voxtype`), with
+dictation delivery and history under `[dictate]`. Native dictation history
+(`dictation-history.jsonl`) is append-only; remove or trim the file manually
+when desired. On Linux, clipboard ownership uses `ext-data-control-v1` (with
+`wlr-data-control-v1` fallback), paste uses `zwp-virtual-keyboard-v1` (with
+`wtype` fallback), PipeWire metadata supplies the default sink without `pactl`,
+and notifications use D-Bus `org.freedesktop.Notifications` (with
+`notify-send` fallback).
 
 `logbook setup` writes the transcribe task to Switchyard's `tasks.d` and asks
 Switchyard to reload. `--systemd` adds `~/.config/systemd/user/logbook.service`
@@ -157,22 +166,25 @@ runs.
 
 ## Windows and macOS
 
-The daemon, the CLI and meetings with their transcripts run on Windows and
-macOS too; build it with `cargo build --release` and run `logbook daemon`
-(any command starts it). What each platform does there:
+The daemon, the CLI, meetings with their transcripts, video-only screen
+captures, and native dictation run on Windows and macOS too; build it with
+`cargo build --release` and run `logbook daemon` (any command starts it). What
+each platform does there:
 
 | | Windows | macOS |
 |---|---|---|
 | Record a meeting | WASAPI, in the daemon | Core Audio, in the daemon |
+| Record the screen | `ffmpeg` (`gdigrab`, video only; no system audio capture yet) | `ffmpeg` (`avfoundation` `Capture screen 0:none`, video only; no system audio capture yet) |
+| Dictation | `cpal` + `[stt]` (clipboard delivery) | `cpal` + `[stt]` (clipboard delivery) |
 | Who has the mic | the microphone privacy records (Windows 10 1903 or newer) | Core Audio's process list (macOS 14 or newer) |
 | Transcripts | Switchyard, or directly at below normal priority | Switchyard, or directly under `lowprio` or `nice` |
 | Copy | the clipboard | `pbcopy` |
 | Notifications | the daemon's log only | Notification Center |
-| Screen, dictation, drawer, do not disturb, `setup --systemd` | not on this platform yet | not on this platform yet |
+| Drawer, do not disturb, `setup --systemd` | not on this platform yet | not on this platform yet |
 
 `meeting.source` names an input device as the system lists it; empty is
-the default input. voxtype is Linux only, so point `transcribe.command` at
-a transcriber that prints text for a WAV file. On macOS the program that
+the default input. `voxtype` is Linux only, so configure `[stt]` (`whisper-cli`,
+`http`, or `command`) for transcription and dictation. On macOS the program that
 starts the daemon (your terminal) asks for microphone access the first time
 a meeting records. `logbook status` and `logbook bar` work as on Linux;
 `logbook doctor` lists what is not on the platform yet. Both native
@@ -223,7 +235,8 @@ logbook start | stop [what]          stop with no argument stops everything
 logbook mark [--kind K] [--at S] [NOTE...]
                                      drop a tagged mark and aside at this moment
 logbook mark --prompt                open the anchored quick-note popover
-logbook dictate                      voxtype record toggle
+logbook dictate [toggle|start|stop|cancel|status]
+                                     dictate via the configured STT backend
 logbook queue <dir>                  transcribe an old meeting folder
 logbook brief [dir|latest]           generate brief.md + brief.json (preserves raw)
 logbook queue-brief <dir>            queue a meeting folder for a brief

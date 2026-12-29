@@ -25,7 +25,13 @@ stop=0
 trap 'stop=1' INT TERM
 printf 'RIFF\000\000\000\000WAVEfmt \020\000\000\000\001\000\001\000\200>\000\000\000}\000\000\002\000\020\000data\000\000\000\000' > "$out"
 while [ $stop = 0 ]; do
-  [ -e "$CTL/mute" ] || head -c 3200 /dev/zero >> "$out"
+  if [ -e "$CTL/mute" ]; then
+    :
+  elif [ -e "$CTL/loud" ]; then
+    head -c 3200 /dev/zero | tr '\0' '\020' >> "$out"
+  else
+    head -c 3200 /dev/zero >> "$out"
+  fi
   sleep 0.1
 done
 [ -e "$CTL/slow" ] && sleep 2
@@ -33,11 +39,27 @@ exit 0
 "#;
 
 const WF_RECORDER: &str = r#"#!/bin/sh
+echo "$@" >> "$CTL/wf-recorder.log"
 for out; do :; done
 stop=0
 trap 'stop=1' INT TERM
 while [ $stop = 0 ]; do sleep 0.1; done
 echo capture > "$out"
+"#;
+
+const GPU_SCREEN_RECORDER: &str = r#"#!/bin/sh
+echo "$@" >> "$CTL/gsr.log"
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = "-o" ]; then out="$arg"; fi
+  prev="$arg"
+done
+stop=0
+trap 'stop=1' INT TERM
+while [ $stop = 0 ]; do sleep 0.1; done
+[ -n "$out" ] && echo capture > "$out"
+exit 0
 "#;
 
 /// Takes two seconds over the loudness pass.
@@ -105,6 +127,7 @@ impl Rig {
         }
         for (name, body) in [
             ("pw-record", PW_RECORD),
+            ("gpu-screen-recorder", GPU_SCREEN_RECORDER),
             ("wf-recorder", WF_RECORDER),
             ("ffmpeg", FFMPEG),
             ("swaync-client", SWAYNC),
@@ -1176,4 +1199,307 @@ fn cli_makes_no_throwaway_socket_connections() {
 
     done.store(true, Ordering::Release);
     let _ = srv.join();
+}
+
+#[test]
+fn screen_backends_and_missing_ffmpeg_skip_loudnorm() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    assert_eq!(r.cmd("start", "screen")["message"], "recording the screen");
+    nap(300);
+    r.cmd("stop", "screen");
+    r.until("gsr capture saved", |r| {
+        r.snap()["saving"].as_array().unwrap().is_empty()
+    });
+    let gsr_log = r.read("ctl/gsr.log");
+    assert!(gsr_log.contains("-w 10x10+0+0"), "{gsr_log}");
+    assert!(gsr_log.contains("-a default_output"), "{gsr_log}");
+    assert!(gsr_log.contains("-o "), "{gsr_log}");
+    assert_eq!(r.snap()["problem"], Value::Null);
+    r.down(libc::SIGTERM);
+
+    // Explicit wf-recorder backend and no ffmpeg on PATH: keeps MP4 without error.
+    let mut r2 = Rig::new("dnd = false");
+    std::fs::remove_file(r2.root.join("bin/ffmpeg")).unwrap();
+    let root_s = r2.root.display().to_string();
+    std::fs::write(
+        r2.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\ndnd = false\n\
+             [screen]\ndir = \"{root_s}/videos\"\nbackend = \"wf-recorder\"\nloudnorm = true\ndnd = false\n\
+             [transcribe]\ncommand = [\"{root_s}/bin/transcriber\"]\nwrap = []\n\
+             [mic]\nwatch = false\n"
+        ),
+    )
+    .unwrap();
+    let mut c = r2.command(&["daemon"]);
+    c.env("PATH", r2.root.join("bin"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r2.start(c);
+    assert_eq!(r2.cmd("start", "screen")["message"], "recording the screen");
+    nap(300);
+    r2.cmd("stop", "screen");
+    r2.until("wf capture saved", |r| {
+        r.snap()["saving"].as_array().unwrap().is_empty()
+    });
+    assert!(r2.read("ctl/wf-recorder.log").contains("-g 0,0 10x10"));
+    assert_eq!(r2.snap()["problem"], Value::Null);
+    let files: Vec<String> = std::fs::read_dir(r2.root.join("videos"))
+        .unwrap()
+        .flatten()
+        .map(|e| std::fs::read_to_string(e.path()).unwrap())
+        .collect();
+    assert_eq!(files, ["capture\n"]);
+}
+
+#[test]
+fn native_dictation_records_transcribes_cancels_and_toggles_history() {
+    let mut r = Rig::new("dnd = false");
+    let fake_stt = r.root.join("bin/fake-stt");
+    script(
+        &fake_stt,
+        "#!/bin/sh\necho 'read_audio_data: 32000'\necho '[BLANK_AUDIO] hello native'\n",
+    );
+    let root_s = r.root.display().to_string();
+    std::fs::write(
+        r.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\ndnd = false\n\
+             [screen]\ndir = \"{root_s}/videos\"\n\
+             [stt]\nbackend = \"cmd\"\ncommand = [\"{root_s}/bin/fake-stt\"]\n\
+             [dictate]\ndelivery = \"clipboard\"\nhistory = true\n\
+             [mic]\nwatch = false\n"
+        ),
+    )
+    .unwrap();
+    let mut c = r.command(&["daemon"]);
+    c.env("LOGBOOK_DATA_DIR", r.root.join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r.start(c);
+
+    // Ensure voxtype being absent does not darken native dictation readiness.
+    assert_eq!(r.snap()["dictation"], "idle");
+    assert_eq!(r.snap()["stt_backend"], "cmd");
+    assert_eq!(r.read("run/dictation-state").trim(), "idle");
+
+    std::fs::write(r.root.join("ctl/loud"), "").unwrap();
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    assert_eq!(r.snap()["dictation"], "recording");
+    assert_eq!(r.snap()["lamp"], "dictating");
+    assert_eq!(r.read("run/dictation-state").trim(), "recording");
+    nap(600);
+
+    assert_eq!(r.ask(json!({"cmd":"dictate_stop"}))["ok"], true);
+    r.until("dictation returns idle", |r| {
+        r.snap()["dictation"] == "idle"
+    });
+    assert_eq!(r.read("run/dictation-state").trim(), "idle");
+    r.until("history entry recorded", |r| {
+        r.snap()["history"]["entries"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
+    });
+    let entry = r.snap()["history"]["entries"][0].clone();
+    assert_eq!(entry["text"], "hello native");
+    assert_eq!(r.snap()["history"]["native"], true);
+    // In headless tests Wayland clipboard isn't present so delivery reports output_failed
+    // while still recording the transcribed text cleanly in history.
+    assert!(
+        matches!(
+            entry["outcome"].as_str(),
+            Some("delivered" | "output_failed")
+        ),
+        "{entry}"
+    );
+
+    // Cancel path writes a cancelled entry and leaves state idle.
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    nap(200);
+    assert_eq!(r.ask(json!({"cmd":"dictate_cancel"}))["ok"], true);
+    r.until("cancelled entry recorded", |r| {
+        r.snap()["history"]["entries"]
+            .as_array()
+            .is_some_and(|a| a.len() == 2)
+    });
+    assert_eq!(r.snap()["history"]["entries"][0]["outcome"], "cancelled");
+
+    // Silent clip is gated as empty without invoking STT.
+    let _ = std::fs::remove_file(r.root.join("ctl/loud"));
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    nap(500);
+    assert_eq!(r.ask(json!({"cmd":"dictate_stop"}))["ok"], true);
+    r.until("silent entry recorded", |r| {
+        r.snap()["history"]["entries"]
+            .as_array()
+            .is_some_and(|a| a.len() == 3)
+    });
+    assert_eq!(r.snap()["history"]["entries"][0]["outcome"], "empty");
+    assert_eq!(r.snap()["history"]["entries"][0]["text"], "");
+
+    // Toggle history pauses then resumes.
+    assert_eq!(r.ask(json!({"cmd":"dictate_toggle_history"}))["ok"], true);
+    r.until("history paused", |r| r.snap()["history"]["paused"] == true);
+    assert_eq!(r.ask(json!({"cmd":"dictate_toggle_history"}))["ok"], true);
+    r.until("history resumed", |r| {
+        r.snap()["history"]["paused"] == false
+    });
+}
+
+#[test]
+fn doctor_passes_without_legacy_tools() {
+    let r = Rig::new("dnd = false");
+    let min_bin = r.root.join("min-bin");
+    std::fs::create_dir_all(&min_bin).unwrap();
+    for tool in [
+        "pw-record",
+        "gpu-screen-recorder",
+        "lineside",
+        "whisper-cli",
+    ] {
+        script(&min_bin.join(tool), "#!/bin/sh\nexit 0\n");
+    }
+    let model = r.root.join("model.bin");
+    std::fs::write(&model, b"ggml").unwrap();
+    let root_s = r.root.display().to_string();
+    std::fs::write(
+        r.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\n\
+             [screen]\ndir = \"{root_s}/videos\"\n\
+             [stt]\nmodel = \"{}\"\n",
+            model.display()
+        ),
+    )
+    .unwrap();
+    let out = r
+        .command(&["doctor"])
+        .env("PATH", &min_bin)
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stdout:\n{stdout}\nstderr:\n{stderr}");
+    assert!(stdout.contains("gpu-screen-recorder"), "{stdout}");
+    assert!(stdout.contains("lineside"), "{stdout}");
+    assert!(stdout.contains("whisper-cli"), "{stdout}");
+}
+
+#[test]
+fn dictation_cancel_during_cmd_transcribing_discards_result() {
+    let mut r = Rig::new("dnd = false");
+    let fake_stt = r.root.join("bin/slow-stt");
+    script(&fake_stt, "#!/bin/sh\nsleep 5\necho 'should not deliver'\n");
+    let root_s = r.root.display().to_string();
+    std::fs::write(
+        r.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\ndnd = false\n\
+             [screen]\ndir = \"{root_s}/videos\"\n\
+             [stt]\nbackend = \"cmd\"\ncommand = [\"{root_s}/bin/slow-stt\"]\n\
+             [dictate]\ndelivery = \"clipboard\"\nhistory = true\n\
+             [mic]\nwatch = false\n"
+        ),
+    )
+    .unwrap();
+    let mut c = r.command(&["daemon"]);
+    c.env("LOGBOOK_DATA_DIR", r.root.join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r.start(c);
+
+    std::fs::write(r.root.join("ctl/loud"), "").unwrap();
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    nap(500);
+    assert_eq!(r.ask(json!({"cmd":"dictate_stop"}))["ok"], true);
+    r.until("dictation transcribing", |r| {
+        r.snap()["dictation"] == "transcribing"
+    });
+    assert_eq!(r.ask(json!({"cmd":"dictate_cancel"}))["ok"], true);
+    r.until("dictation cancelled to idle", |r| {
+        r.snap()["dictation"] == "idle"
+    });
+    assert_eq!(r.snap()["problem"], Value::Null);
+    r.until("cancelled history entry recorded", |r| {
+        r.snap()["history"]["entries"]
+            .as_array()
+            .is_some_and(|a| a.len() == 1)
+    });
+    let e = &r.snap()["history"]["entries"][0];
+    assert_eq!(e["outcome"], "cancelled", "{e}");
+    assert_eq!(e["text"], "", "{e}");
+    assert_eq!(r.snap()["problem"], Value::Null);
+}
+
+#[test]
+fn dictation_cancel_during_http_transcribing_discards_result() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let srv = std::thread::spawn(move || {
+        if let Ok((mut s, _)) = listener.accept() {
+            let mut buf = [0u8; 4096];
+            let _ = s.read(&mut buf);
+            std::thread::sleep(Duration::from_millis(400));
+            let body = r#"{"text":"should not deliver"}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = s.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut r = Rig::new("dnd = false");
+    let root_s = r.root.display().to_string();
+    std::fs::write(
+        r.root.join("cfg/config.toml"),
+        format!(
+            "[meeting]\ndir = \"{root_s}/meetings\"\ndnd = false\n\
+             [screen]\ndir = \"{root_s}/videos\"\n\
+             [stt]\nbackend = \"http\"\nurl = \"http://127.0.0.1:{port}/v1/audio/transcriptions\"\n\
+             [dictate]\ndelivery = \"clipboard\"\nhistory = true\n\
+             [mic]\nwatch = false\n"
+        ),
+    )
+    .unwrap();
+    let mut c = r.command(&["daemon"]);
+    c.env("LOGBOOK_DATA_DIR", r.root.join("data"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r.start(c);
+
+    std::fs::write(r.root.join("ctl/loud"), "").unwrap();
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    nap(500);
+    assert_eq!(r.ask(json!({"cmd":"dictate_stop"}))["ok"], true);
+    r.until("dictation transcribing", |r| {
+        r.snap()["dictation"] == "transcribing"
+    });
+    assert_eq!(r.ask(json!({"cmd":"dictate_cancel"}))["ok"], true);
+    r.until("dictation cancelled to idle", |r| {
+        r.snap()["dictation"] == "idle"
+    });
+    let _ = srv.join();
+    nap(200);
+    assert_eq!(r.snap()["dictation"], "idle");
+    assert_eq!(r.snap()["problem"], Value::Null);
+    let entries = r.snap()["history"]["entries"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        !entries.iter().any(|e| e["text"]
+            .as_str()
+            .unwrap_or("")
+            .contains("should not deliver")),
+        "{entries:?}"
+    );
+    assert!(
+        entries.iter().any(|e| e["outcome"] == "cancelled"),
+        "{entries:?}"
+    );
 }

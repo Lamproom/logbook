@@ -282,15 +282,18 @@ impl Dictated {
     }
 }
 
-/// voxtype's dictation history, from `voxtype history list --json`.
+/// Dictation history, either from Logbook's native JSONL log or from
+/// `voxtype history list --json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct History {
-    /// voxtype answered. False when it is not installed, or too old to keep
-    /// a history (before 1.3).
+    /// True when the active dictation history backend answered.
     pub known: bool,
+    /// True when served by Logbook's native JSONL history rather than voxtype.
+    #[serde(default)]
+    pub native: bool,
     pub enabled: bool,
     pub paused: bool,
-    /// Days voxtype keeps; 0 keeps everything.
+    /// Days kept; 0 keeps everything.
     pub retention_days: u32,
     /// Dictations kept in all, which can be more than `entries` holds.
     pub count: u32,
@@ -327,9 +330,15 @@ pub struct Snapshot {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub brief_jobs: Vec<Job>,
     pub recordings: Vec<Recording>,
-    /// What voxtype has kept of your dictation.
+    /// What voxtype or Logbook has kept of your dictation.
     #[serde(default)]
     pub history: History,
+    /// Resolved STT backend kind (`cmd`, `http`, `voxtype`) when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stt_backend: Option<String>,
+    /// Default PipeWire audio sink name, when reported.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_sink: Option<String>,
     /// Logbook turned do not disturb on and will turn it off again.
     pub dnd_held: bool,
     pub config_error: Option<String>,

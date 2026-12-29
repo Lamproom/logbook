@@ -127,6 +127,7 @@ pub fn history(json: &str) -> Option<History> {
         .collect();
     Some(History {
         known: true,
+        native: false,
         enabled: list.enabled,
         paused: list.paused,
         retention_days: list.retention_days,

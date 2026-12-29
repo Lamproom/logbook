@@ -141,10 +141,22 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str]) -> Result<(), String
     Ok(())
 }
 
-/// Puts a file's text on the clipboard.
+/// Puts a file's text on the clipboard via the daemon, falling back to
+/// `wl-copy` only when the daemon cannot handle it.
 fn copy_file(path: &str) -> Result<(), String> {
     use std::io::Write;
     let text = std::fs::read(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    if text.len() <= logbook_core::protocol::MAX_COPY_BYTES {
+        if let Ok(s) = std::str::from_utf8(&text) {
+            if let Ok(r) = logbook_core::protocol::request(&Request::CopyText {
+                text: s.to_string(),
+            }) {
+                if r.ok {
+                    return Ok(());
+                }
+            }
+        }
+    }
     let mut c = std::process::Command::new("wl-copy")
         .stdin(std::process::Stdio::piped())
         .spawn()
@@ -163,7 +175,7 @@ fn copy_file(path: &str) -> Result<(), String> {
 /// keeps saying what was true before.
 fn live_sig(s: &Snapshot) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
         s.meeting.as_ref().map(|m| {
             (
                 &m.dir,
@@ -178,6 +190,7 @@ fn live_sig(s: &Snapshot) -> String {
         s.screen.as_ref().map(|x| (&x.path, x.phase)),
         s.saving.iter().map(|x| &x.path).collect::<Vec<_>>(),
         s.dictation,
+        s.stt_backend,
         s.dnd_held,
         s.others().next().is_some(),
         s.mic_known
@@ -874,7 +887,16 @@ impl Board {
 
     fn dictate(self: &Rc<Self>) {
         self.hide(Close::Asked);
-        self.launch("voxtype", &["record", "toggle"]);
+        let is_vox = self
+            .snap
+            .borrow()
+            .as_ref()
+            .is_some_and(|s| s.stt_backend.as_deref() == Some("voxtype"));
+        if is_vox {
+            self.launch("voxtype", &["record", "toggle"]);
+        } else {
+            self.ask(Request::DictateToggle);
+        }
     }
 
     fn now(&self) -> f64 {
@@ -1224,15 +1246,21 @@ impl Board {
         if matches!(s.dictation, Dictation::Recording | Dictation::Transcribing) {
             let c = card(&["live", "stop"]);
             let typing = s.dictation == Dictation::Transcribing;
+            let is_vox = s.stt_backend.as_deref() == Some("voxtype");
+            let heading = if is_vox {
+                "Dictation \u{b7} voxtype"
+            } else {
+                "Dictation"
+            };
             c.append(&lab_row(
-                "Dictation \u{b7} voxtype",
-                if typing { "typing" } else { "listening" },
+                heading,
+                if typing { "transcribing" } else { "listening" },
             ));
             c.append(&label(
                 if typing {
-                    "Typing out what you said\u{2026}"
+                    "Transcribing what you said\u{2026}"
                 } else {
-                    "Release the key, or press Stop, to type it."
+                    "Release the key, or press Stop, to paste it."
                 },
                 &["dim"],
             ));
@@ -1240,7 +1268,27 @@ impl Board {
                 let btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
                 btns.add_css_class("actions");
                 let stop = button(STOP, "Stop", &["danger"]);
-                self.bind(&stop, |d| d.launch("voxtype", &["record", "stop"]));
+                if is_vox {
+                    self.bind(&stop, |d| {
+                        d.hide(Close::Asked);
+                        let w = Rc::downgrade(d);
+                        glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                            if let Some(d) = w.upgrade() {
+                                d.launch("voxtype", &["record", "stop"]);
+                            }
+                        });
+                    });
+                } else {
+                    self.bind(&stop, |d| {
+                        d.hide(Close::Asked);
+                        let w = Rc::downgrade(d);
+                        glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                            if let Some(d) = w.upgrade() {
+                                d.ask(Request::DictateStop);
+                            }
+                        });
+                    });
+                }
                 btns.append(&stop);
                 c.append(&btns);
             }
@@ -1803,8 +1851,8 @@ impl Board {
     }
 
     /// One dictation as a row: what was said, when, how long, where, and
-    /// Copy and Type it again. voxtype does both, from its own history.
-    fn dictation_row(self: &Rc<Self>, e: &Dictated, now: f64) -> gtk::Box {
+    /// Copy and Paste again.
+    fn dictation_row(self: &Rc<Self>, e: &Dictated, now: f64, native: bool) -> gtk::Box {
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
         row.add_css_class("row");
         row.append(&label(
@@ -1843,18 +1891,35 @@ impl Board {
             let b = button(COPY, "Copy", &["flat-chip"]);
             b.set_valign(gtk::Align::Center);
             let id = e.id.clone();
-            self.bind(&b, move |d| d.launch("voxtype", &["history", "copy", &id]));
+            if native {
+                self.bind(&b, move |d| d.ask(Request::DictateCopy { id: id.clone() }));
+            } else {
+                self.bind(&b, move |d| d.launch("voxtype", &["history", "copy", &id]));
+            }
             row.append(&b);
             let b = button(KEYBOARD, "", &["flat-chip", "icon"]);
             b.set_valign(gtk::Align::Center);
-            b.set_tooltip_text(Some("Type it again where you were"));
+            b.set_tooltip_text(Some("Paste it again where you were"));
             let id = e.id.clone();
-            self.bind(&b, move |d| {
-                // The drawer holds the keyboard: close it, and let voxtype
-                // wait for focus to go back before it types.
-                d.hide(Close::Asked);
-                d.launch("voxtype", &["history", "paste", &id, "--delay-ms", "350"]);
-            });
+            if native {
+                self.bind(&b, move |d| {
+                    d.hide(Close::Asked);
+                    let w = Rc::downgrade(d);
+                    let id = id.clone();
+                    glib::timeout_add_local_once(Duration::from_millis(350), move || {
+                        if let Some(d) = w.upgrade() {
+                            d.ask(Request::DictatePaste { id });
+                        }
+                    });
+                });
+            } else {
+                self.bind(&b, move |d| {
+                    // The drawer holds the keyboard: close it, and let voxtype
+                    // wait for focus to go back before it types.
+                    d.hide(Close::Asked);
+                    d.launch("voxtype", &["history", "paste", &id, "--delay-ms", "350"]);
+                });
+            }
             row.append(&b);
         }
         row
@@ -1864,8 +1929,9 @@ impl Board {
         let h = &s.history;
         let t = logbook_core::now();
         let sig = format!(
-            "{}:{}:{}:{}:{}|{}",
+            "{}:{}:{}:{}:{}:{}|{}",
             h.known,
+            h.native,
             h.enabled,
             h.paused,
             h.count,
@@ -1885,7 +1951,11 @@ impl Board {
         if !h.known {
             let c = card(&[]);
             let l = wrapped(
-                "voxtype is not answering. Dictation history needs voxtype 1.3 or newer.",
+                if s.stt_backend.as_deref() == Some("voxtype") {
+                    "voxtype is not answering. Dictation history needs voxtype 1.3 or newer."
+                } else {
+                    "No dictation history yet."
+                },
                 &[],
                 None,
             );
@@ -1907,6 +1977,8 @@ impl Board {
             let l = wrapped(
                 &if h.enabled {
                     "Paused: nothing you dictate is kept until you resume.".to_string()
+                } else if h.native {
+                    "Logbook is not keeping what you dictate. Turned on, every dictation lands here, failed and cancelled ones too.".to_string()
                 } else {
                     format!(
                         "voxtype is not keeping what you dictate. Turned on, every dictation lands here, failed and cancelled ones too, {kept}."
@@ -1920,11 +1992,19 @@ impl Board {
             btns.add_css_class("actions");
             let b = if h.enabled {
                 let b = button(RESUME, "Resume", &["primary"]);
-                self.bind(&b, |d| d.history_then_rescan(&["resume"]));
+                if h.native {
+                    self.bind(&b, |d| d.ask(Request::DictateToggleHistory));
+                } else {
+                    self.bind(&b, |d| d.history_then_rescan(&["resume"]));
+                }
                 b
             } else {
                 let b = button(MIC, "Turn on", &["primary"]);
-                self.bind(&b, |d| d.history_then_rescan(&["enable"]));
+                if h.native {
+                    self.bind(&b, |d| d.ask(Request::DictateToggleHistory));
+                } else {
+                    self.bind(&b, |d| d.history_then_rescan(&["enable"]));
+                }
                 b
             };
             btns.append(&b);
@@ -1936,9 +2016,17 @@ impl Board {
             if h.keeping() {
                 let c = card(&[]);
                 let l = wrapped(
-                    &format!(
-                        "Nothing dictated yet. Each dictation lands here as voxtype types it, {kept}."
-                    ), &[], None);
+                    &if h.native {
+                        "Nothing dictated yet. Each dictation lands here as Logbook finishes it."
+                            .to_string()
+                    } else {
+                        format!(
+                            "Nothing dictated yet. Each dictation lands here as voxtype types it, {kept}."
+                        )
+                    },
+                    &[],
+                    None,
+                );
                 c.append(&l);
                 self.dictations.append(&c);
             }
@@ -1954,27 +2042,36 @@ impl Board {
                 &right,
             ));
             for e in &h.entries {
-                self.dictations.append(&self.dictation_row(e, self.now()));
+                self.dictations
+                    .append(&self.dictation_row(e, self.now(), h.native));
             }
         }
 
         if h.enabled {
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             btns.add_css_class("actions");
-            let b = button(SEARCH, "Search and correct", &["flat-chip"]);
-            b.set_tooltip_text(Some("voxtype's history window"));
-            self.bind(&b, |d| {
-                d.hide(Close::Asked);
-                d.launch("voxtype", &["history", "view"]);
-            });
-            btns.append(&b);
+            if !h.native {
+                let b = button(SEARCH, "Search and correct", &["flat-chip"]);
+                b.set_tooltip_text(Some("voxtype's history window"));
+                self.bind(&b, |d| {
+                    d.hide(Close::Asked);
+                    d.launch("voxtype", &["history", "view"]);
+                });
+                btns.append(&b);
+            }
             if !h.paused {
                 let b = button(PAUSE, "Pause", &["flat-chip"]);
                 b.set_tooltip_text(Some("Keep nothing you dictate until you resume"));
-                self.bind(&b, |d| d.history_then_rescan(&["pause"]));
+                if h.native {
+                    self.bind(&b, |d| d.ask(Request::DictateToggleHistory));
+                } else {
+                    self.bind(&b, |d| d.history_then_rescan(&["pause"]));
+                }
                 btns.append(&b);
             }
-            self.dictations.append(&btns);
+            if btns.first_child().is_some() {
+                self.dictations.append(&btns);
+            }
         }
     }
 }
