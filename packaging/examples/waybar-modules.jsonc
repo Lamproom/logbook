@@ -1,0 +1,9 @@
+// Add "custom/logbook" to one of waybar's module lists, and this beside them.
+"custom/logbook": {
+  "exec": "logbook bar",
+  "return-type": "json",
+  "on-click": "logbook toggle",
+  "on-click-right": "logbook stop",
+  "on-click-middle": "logbook dictate",
+  "tooltip": true
+}

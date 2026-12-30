@@ -1,0 +1,75 @@
+# ~/.config/logbook/config.toml. Every key is optional; these are the
+# defaults. A saved change applies at once.
+
+[bar]
+icon_off = "󰍬"        # mic closed
+icon_mic = "󰍬"        # another app has the mic
+icon_rec = "󰑊"        # Logbook records
+icon_dictate = "󰍬"
+icon_busy = "󰔟"       # saving or transcribing
+show_app = true       # name the app holding the mic (24 characters at most)
+namespace = "waybar"  # layer-shell namespace of the bar
+
+[meeting]
+dir = "~/Audio/meetings"
+chunk = 900           # seconds per chunk (10 to 86400)
+source = ""           # pw-record --target; empty is the default input
+dnd = true            # Telegraph's or swaync's do not disturb
+transcribe = true     # queue a transcript on stop
+
+[screen]
+dir = "~/Videos"
+backend = "auto"      # "auto", "gpu-screen-recorder", "wf-recorder", or "ffmpeg"
+picker = "auto"       # "auto", "lineside", or "slurp"
+audio = "monitor"     # "monitor", "none", or a PipeWire source name
+loudnorm = true
+dnd = true
+
+[transcribe]
+runner = "auto"       # "auto", "switchyard" or "direct"
+task = "logbook-transcribe"
+command = ["voxtype", "transcribe"]   # legacy default routes through [stt] when non-voxtype
+wrap = ["lowprio"]    # what a direct run is wrapped in
+post_command = []     # optional hook run after transcript.md is written
+
+[stt]
+backend = "auto"      # "auto", "cmd", "http", or "voxtype"
+model = "~/.local/share/logbook/models/ggml-base.en.bin"
+language = "en"
+command = []          # empty uses default whisper-cli invocation
+# url = "http://127.0.0.1:8080/v1/audio/transcriptions"
+# api_key_env = "STT_API_KEY"
+
+[dictate]
+delivery = "paste"    # "paste" or "clipboard"
+max_secs = 60
+history = true
+retention_days = 0    # drop dictations older than this; 0 keeps them all
+terminal_classes = ["kitty", "float-term", "foot", "Alacritty", "org.wezfurlong.wezterm", "com.mitchellh.ghostty"]
+
+[timetable]
+enabled = true        # attach calendar title/attendees from Timetable on start
+match_window_mins = 15
+
+[brief]
+enabled = false       # auto-queue brief after transcribe finishes
+runner = "auto"       # "auto", "switchyard" or "direct"
+task = "logbook-brief"
+command = ["claude", "-p", "--model", "sonnet"]
+# [[brief.sync_notes]]
+# match = "*Cutover*"
+# path = "~/Sites/notes/sync.md"
+# auto_append = false
+
+[mic]
+watch = true
+ignore = []           # binaries or app names
+
+[drawer]
+width = 440
+max_height = 0.8
+gap = 8
+recent = 30           # recordings and dictations listed
+
+[theme]
+# font = "PragmataPro Liga"   # the drawer's font; colors are bar-anchor's

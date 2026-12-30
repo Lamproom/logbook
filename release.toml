@@ -1,3 +1,5 @@
 name = "logbook"
 bins = ["logbook", "logbook-board"]
 build_args = ["-p", "logbook", "-p", "logbook-board"]
+include = ["packaging/completions", "packaging/man", "packaging/systemd", "packaging/examples"]
+notes_file = "docs/releases/{version}.md"

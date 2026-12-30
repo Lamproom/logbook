@@ -1,0 +1,108 @@
+#compdef logbook
+# zsh completion for logbook
+
+_logbook() {
+    local -a commands
+    commands=(
+        'toggle:open or close the drawer, or start or stop a recording'
+        'show:open the drawer, or print a meeting'
+        'hide:close the drawer'
+        'start:start a recording'
+        'stop:stop one recording, or everything'
+        'mark:mark this moment of the meeting'
+        'dictate:dictate with the configured backend'
+        'queue:queue a meeting for a transcript'
+        'transcribe:transcribe a meeting now'
+        'brief:write the brief of a meeting'
+        'queue-brief:queue a meeting for a brief'
+        'copy:copy a transcript, brief or agent packet'
+        'followups:list or add candidate follow-ups'
+        'sync-append:append a brief to a sync note'
+        'meta:set the title of a meeting'
+        'list:recent recordings'
+        'bar:the bar module (JSON lines)'
+        'status:what records and who has the mic'
+        'doctor:check the setup'
+        'setup:add the Switchyard tasks, and a user service'
+        'daemon:run the daemon in the foreground'
+        'restart:restart the daemon and the drawer'
+        'help:show the usage'
+    )
+    if (( CURRENT == 2 )); then
+        _describe -t commands 'logbook command' commands
+        _arguments '--version[print the version]'
+        return
+    fi
+    if [[ $words[CURRENT-1] == --kind ]]; then
+        compadd mark decision action question quote
+        return
+    fi
+    if [[ $words[CURRENT-1] == --target ]]; then
+        _files
+        return
+    fi
+    case $words[2] in
+        toggle)
+            compadd -- --center meeting screen
+            ;;
+        show)
+            compadd -- --center --json --raw --brief --marks --for-agent latest
+            _files -/
+            ;;
+        start)
+            compadd -- meeting screen
+            ;;
+        stop)
+            compadd -- meeting screen
+            ;;
+        mark)
+            compadd -- --kind --at --prompt --center
+            ;;
+        dictate)
+            compadd -- --json toggle start stop cancel status history
+            ;;
+        queue)
+            _files -/
+            ;;
+        transcribe)
+            _files -/
+            ;;
+        brief)
+            compadd -- latest
+            _files -/
+            ;;
+        queue-brief)
+            _files -/
+            ;;
+        copy)
+            compadd -- --brief --for-agent --path latest
+            _files -/
+            ;;
+        followups)
+            compadd -- --apply latest
+            _files -/
+            ;;
+        sync-append)
+            compadd -- --target --dry-run latest
+            _files -/
+            ;;
+        meta)
+            compadd -- --title latest
+            _files -/
+            ;;
+        list)
+            compadd -- --json
+            ;;
+        status)
+            compadd -- --json
+            ;;
+        doctor)
+            compadd -- --json
+            ;;
+        setup)
+            compadd -- --systemd
+            ;;
+    esac
+}
+
+_logbook "$@"

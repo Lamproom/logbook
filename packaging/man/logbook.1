@@ -1,0 +1,77 @@
+.TH LOGBOOK 1 "2026-12-30" "logbook" "User Commands"
+.SH NAME
+logbook \- an On Air lamp for the bar: meetings, screen captures, dictation and transcripts
+.SH SYNOPSIS
+.B logbook
+.I command
+.RI [ arguments ]
+.SH DESCRIPTION
+.B logbook
+keeps one lamp in Gantry or waybar for everything that listens to the
+microphone. It is red while Logbook records or takes dictation, amber while a
+capture is saved or a transcript is made, frost while another app has the
+microphone, dim when nothing listens, and a question mark when that cannot be
+known. Clicking it opens a drawer
+.RB ( logbook\-board )
+with the live recording, the recordings on disk, their transcripts and the
+dictation history.
+.PP
+One binary is the daemon, the bar module and the command line. Commands that
+need the daemon start it.
+.SH COMMANDS
+.nf
+  logbook toggle [\-\-center]           open or close the drawer from the clicked icon
+  logbook show [\-\-center] | hide      open or close the drawer
+  logbook toggle meeting|screen       start or stop a recording (screen asks
+                                      Lineside, else slurp, for a region)
+  logbook start meeting|screen        start a recording
+  logbook stop [meeting|screen]       stop one recording, or everything
+  logbook mark [\-\-kind K] [\-\-at S] [NOTE...]
+                                      mark this moment with an optional tag and aside
+  logbook mark \-\-prompt [\-\-center]    open the anchored quick\-note popover
+  logbook dictate [toggle|start|stop|cancel|status]
+                                      dictate via the configured STT backend
+  logbook dictate history [\-\-json]    what was dictated lately
+  logbook queue <dir>                 queue a meeting folder for a transcript
+  logbook transcribe <dir>            transcribe a meeting folder now
+  logbook brief [dir|latest]          generate brief.md + brief.json (preserves raw)
+  logbook queue\-brief <dir>           queue a meeting folder for a brief
+  logbook show [dir|latest] [\-\-json|\-\-raw|\-\-brief|\-\-marks|\-\-for\-agent]
+                                      inspect a meeting's artifacts
+  logbook copy [dir|latest] [\-\-brief|\-\-for\-agent|\-\-path]
+                                      copy transcript, brief, agent packet, or path
+  logbook followups [dir|latest] [\-\-apply]
+                                      list (or add to Waybill) candidate follow\-ups
+  logbook sync\-append [dir|latest] [\-\-target PATH] [\-\-dry\-run]
+                                      idempotently append brief bullets to a sync note
+  logbook meta [dir|latest] \-\-title T set or override a meeting's title
+  logbook list [\-\-json]               recent recordings
+  logbook bar                         the waybar/Gantry module (prints JSON lines)
+  logbook status [\-\-json]             what is recording and who has the mic
+  logbook doctor [\-\-json]             check the setup
+  logbook restart                     restart the daemon and the drawer (an
+                                      upgrade needs it), unless one records
+  logbook setup [\-\-systemd]           add transcribe + brief tasks to Switchyard,
+                                      and with \-\-systemd a user service
+  logbook daemon                      run the daemon in the foreground
+  logbook \-\-version
+.fi
+.SH EXIT STATUS
+0 when it worked, 1 when it did not.
+.B logbook doctor
+exits 1 when a check failed.
+.SH FILES
+.TP
+.I ~/.config/logbook/config.toml
+The config. Every key is optional.
+.TP
+.I ~/.config/logbook/style.css
+Styles for the drawer.
+.TP
+.I ~/.local/state/logbook
+The transcript queue and the logs.
+.TP
+.I ~/.local/share/logbook/dictation\-history.jsonl
+What was dictated, unless voxtype keeps it.
+.SH SEE ALSO
+https://github.com/Lamproom/logbook

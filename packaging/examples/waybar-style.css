@@ -1,0 +1,9 @@
+#custom-logbook,
+#custom-logbook.unknown,
+#custom-logbook.offline { color: #9ea6b2; }
+#custom-logbook.mic { color: #88c0d0; }
+#custom-logbook.recording,
+#custom-logbook.dictating { color: #ea858e; }
+#custom-logbook.processing,
+#custom-logbook.transcribing { color: #ebcb8b; }
+#custom-logbook.problem { border-bottom: 2px solid #ea858e; }
