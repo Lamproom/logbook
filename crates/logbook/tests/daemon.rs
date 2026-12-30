@@ -580,8 +580,11 @@ fn a_mic_that_cannot_be_recorded_is_not_a_saved_meeting() {
     r.up();
     r.cmd("start", "meeting");
     r.until("it gives up", |r| r.snap()["meeting"].is_null());
+    r.until("the notification", |r| {
+        r.read("ctl/notify.log")
+            .contains("Meeting recording failed")
+    });
     let notes = r.read("ctl/notify.log");
-    assert!(notes.contains("Meeting recording failed"), "{notes}");
     assert!(!notes.contains("Meeting saved"), "{notes}");
     assert!(r.queued().is_empty());
     assert!(r.snap()["problem"].is_string());
