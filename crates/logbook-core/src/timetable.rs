@@ -63,16 +63,43 @@ struct Reply {
     snapshot: Option<Snapshot>,
 }
 
+fn ask(request: &str, timeout: Duration) -> Option<Reply> {
+    let path = crate::paths::timetable_socket();
+    let mut s = crate::transport::connect_to(&path, Some(timeout)).ok()?;
+    s.write_all(request.as_bytes()).ok()?;
+    s.write_all(b"\n").ok()?;
+    let mut out = String::new();
+    BufReader::new(s).read_line(&mut out).ok()?;
+    serde_json::from_str(&out).ok()
+}
+
 /// Fetches Timetable's current snapshot, returning `None` if it is not running
 /// or unreachable.
 pub fn snapshot() -> Option<Snapshot> {
-    let path = crate::paths::timetable_socket();
-    let mut s = crate::transport::connect_to(&path, Some(Duration::from_secs(2))).ok()?;
-    s.write_all(b"{\"cmd\":\"snapshot\"}\n").ok()?;
-    let mut out = String::new();
-    BufReader::new(s).read_line(&mut out).ok()?;
-    let r: Reply = serde_json::from_str(&out).ok()?;
-    r.snapshot
+    ask(r#"{"cmd":"snapshot"}"#, Duration::from_secs(2))?.snapshot
+}
+
+/// The event whose meeting `link` is: a recurring one's occurrences share
+/// it, so the one running, else the nearest.
+fn event_with_link<'a>(events: &'a [CalEvent], link: &str, now: i64) -> Option<&'a CalEvent> {
+    events
+        .iter()
+        .filter(|e| e.link.as_deref() == Some(link))
+        .min_by_key(|e| (!(e.start <= now && now < e.end), (e.start - now).abs()))
+}
+
+/// Has Timetable join the meeting behind `link`, when it is running and the
+/// link is in its agenda: it switches to the meeting workspace, opens the
+/// link in the browser profile meetings go to and stops calling for the
+/// meeting. False when it did not.
+pub fn join(link: &str) -> bool {
+    let Some(s) = snapshot() else { return false };
+    let Some(e) = event_with_link(&s.events, link, crate::now() as i64) else {
+        return false;
+    };
+    let key = format!("{}@{}", e.uid, e.start);
+    let request = serde_json::json!({"cmd": "join", "key": key}).to_string();
+    ask(&request, Duration::from_secs(5)).is_some_and(|r| r.ok)
 }
 
 /// Matches the calendar meeting active at `at_unix` (Unix seconds).
@@ -216,6 +243,21 @@ mod tests {
         let meta = to_calendar_meta(&m);
         assert_eq!(meta.attendees, vec!["Alice", "bob@example.com"]);
         assert!(summary_line(&m).contains("2 people"));
+    }
+
+    #[test]
+    fn a_shared_link_is_the_occurrence_you_are_joining() {
+        let zoom = Some("https://zoom.us/j/1".to_string());
+        let at = |uid: &str, start: i64| CalEvent {
+            link: zoom.clone(),
+            ..ev(uid, "Standup", start, start + 1800)
+        };
+        let other = ev("x", "Other", 86_400, 90_000);
+        let all = [at("mon", 0), other, at("tue", 86_400), at("wed", 172_800)];
+        let pick = |now| event_with_link(&all, "https://zoom.us/j/1", now).map(|e| &*e.uid);
+        assert_eq!(pick(86_100), Some("tue"));
+        assert_eq!(pick(87_900), Some("tue"));
+        assert!(event_with_link(&all, "https://zoom.us/j/2", 0).is_none());
     }
 
     #[test]

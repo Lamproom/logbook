@@ -1,5 +1,5 @@
 # fish completion for logbook
-set -l commands toggle show hide start stop mark dictate queue transcribe brief queue-brief copy followups sync-append meta list bar status doctor setup daemon restart help
+set -l commands toggle show hide start stop mark greenroom dictate queue transcribe brief queue-brief copy followups sync-append meta list bar status doctor setup daemon restart help
 complete -c logbook -f
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -l version -d 'print the version'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a toggle -d 'open or close the drawer, or start or stop a recording'
@@ -8,6 +8,7 @@ complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a hide -d 'c
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a start -d 'start a recording'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a stop -d 'stop one recording, or everything'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a mark -d 'mark this moment of the meeting'
+complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a greenroom -d 'check your camera, mic and lights before a call'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a dictate -d 'dictate with the configured backend'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a queue -d 'queue a meeting for a transcript'
 complete -c logbook -n "not __fish_seen_subcommand_from $commands" -a transcribe -d 'transcribe a meeting now'
@@ -41,6 +42,9 @@ complete -c logbook -n "__fish_seen_subcommand_from mark" -l kind -x -a "mark de
 complete -c logbook -n "__fish_seen_subcommand_from mark" -l at -x
 complete -c logbook -n "__fish_seen_subcommand_from mark" -l prompt
 complete -c logbook -n "__fish_seen_subcommand_from mark" -l center
+complete -c logbook -n "__fish_seen_subcommand_from greenroom" -l meeting -x
+complete -c logbook -n "__fish_seen_subcommand_from greenroom" -l join-url -x
+complete -c logbook -n "__fish_seen_subcommand_from greenroom" -l device -r -F
 complete -c logbook -n "__fish_seen_subcommand_from dictate" -a "toggle start stop cancel status history"
 complete -c logbook -n "__fish_seen_subcommand_from dictate" -l json
 complete -c logbook -n "__fish_seen_subcommand_from queue" -a "(__fish_complete_directories)"

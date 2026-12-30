@@ -42,6 +42,11 @@ fn follow(tx: async_channel::Sender<Msg>) {
 }
 
 pub fn main() -> glib::ExitCode {
+    // Before `--version`, which a meeting's title could be.
+    let given: Vec<String> = std::env::args().skip(1).collect();
+    if given.first().is_some_and(|a| a == "--greenroom") {
+        return crate::greenroom::main(&given[1..]);
+    }
     if boot::version_flag("logbook-board", env!("CARGO_PKG_VERSION")) {
         return glib::ExitCode::SUCCESS;
     }

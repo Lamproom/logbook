@@ -64,6 +64,7 @@ const SEARCH: &str = "\u{f0349}";
 const NOTE: &str = "\u{f03eb}";
 const PLUS: &str = "\u{f0415}";
 const SEND: &str = "\u{f048a}";
+const CAMERA: &str = "\u{f05a0}";
 
 /// Logbook's own widgets, over bar-anchor's look.
 const APP_CSS: &str = include_str!("style.css");
@@ -850,6 +851,7 @@ impl Board {
                     }
                 }
             }
+            gdk::Key::g => self.green_room(),
             gdk::Key::s => {
                 if snap.as_ref().is_some_and(|s| s.screen.is_some()) {
                     self.ask(Request::Stop {
@@ -891,6 +893,11 @@ impl Board {
             // It says itself, in a notification, why it did not start.
             let _ = run(logbook_bin(), &["start", "screen"]);
         });
+    }
+
+    fn green_room(self: &Rc<Self>) {
+        self.hide(Close::Asked);
+        self.launch(logbook_bin(), &["greenroom"]);
     }
 
     fn dictate(self: &Rc<Self>) {
@@ -1325,7 +1332,7 @@ impl Board {
             && !matches!(s.dictation, Dictation::Recording | Dictation::Transcribing);
         if idle {
             let c = card(None);
-            c.append(&lab_row(
+            let head = lab_row(
                 "Mic",
                 if s.others().next().is_some() {
                     "in use"
@@ -1336,7 +1343,13 @@ impl Board {
                 } else {
                     "unknown"
                 },
-            ));
+            );
+            // Up here: the buttons below already take the panel's width.
+            let green = button(CAMERA, "", &["flat-chip", "icon"]);
+            green.set_tooltip_text(Some("Green room: check camera, mic and lights (g)"));
+            self.bind(&green, |d| d.green_room());
+            head.append(&green);
+            c.append(&head);
             let text = if s.others().next().is_some() {
                 "Logbook is not recording."
             } else if s.mic_unwatched {

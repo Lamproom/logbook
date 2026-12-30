@@ -10,6 +10,7 @@ _logbook() {
         'start:start a recording'
         'stop:stop one recording, or everything'
         'mark:mark this moment of the meeting'
+        'greenroom:check your camera, mic and lights before a call'
         'dictate:dictate with the configured backend'
         'queue:queue a meeting for a transcript'
         'transcribe:transcribe a meeting now'
@@ -37,7 +38,7 @@ _logbook() {
         compadd mark decision action question quote
         return
     fi
-    if [[ $words[CURRENT-1] == --target ]]; then
+    if [[ $words[CURRENT-1] == (--target|--device) ]]; then
         _files
         return
     fi
@@ -57,6 +58,9 @@ _logbook() {
             ;;
         mark)
             compadd -- --kind --at --prompt --center
+            ;;
+        greenroom)
+            compadd -- --meeting --join-url --device
             ;;
         dictate)
             compadd -- --json toggle start stop cancel status history

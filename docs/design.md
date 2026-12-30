@@ -55,6 +55,11 @@ logbook daemon ──owns──> pw-record (one per 15 minute chunk)
       ├── socket ──> logbook bar        (waybar custom module, JSON lines)
       ├── socket ──> logbook-board      (GTK4 layer-shell drawer)
       └── socket <── logbook CLI, logbook transcribe (progress reports)
+
+logbook greenroom ──becomes──> logbook-board --greenroom (no daemon needed)
+                                 ──owns──> ffmpeg (camera), pw-record (level)
+                                 ──runs──> points, coupler, xdg-open
+                                 ──socket──> Timetable (Join)
 ```
 
 Crates:
@@ -64,7 +69,7 @@ Crates:
 | [`bar-anchor`](https://github.com/Lamproom/bar-anchor) | Anchoring and panel placement, shared by the waybar apps and pinned by tag in the root `Cargo.toml`. |
 | `logbook-core` | Paths, config, model, socket protocol, recordings on disk, the transcript plan, the 16 kHz resampler, and the WAV, MP4, PipeWire-graph, voxtype and Switchyard parsers. No processes, no PipeWire, no GTK. |
 | `logbook` | The daemon, the CLI, the waybar module and the transcribe worker. |
-| `logbook-board` | The drawer. |
+| `logbook-board` | The drawer, and the green room's window. |
 
 ## Process ownership
 
@@ -480,12 +485,53 @@ states take the palette's state classes: `stop` on air and dictating,
 `caution` saving and transcribing, `frost` while another app has the mic,
 `idle` off, unknown or offline.
 
+## The green room
+
+`logbook greenroom [--meeting <title>] [--join-url <link>] [--device <path>]`
+is a small window to check yourself in before a call: the camera's picture,
+the mic's level with mute, the key lights, and Join. `g` and the camera button
+in the drawer's Mic card open it, and so does Timetable's drawer, with the
+meeting's title and link. It is Linux only for now.
+
+The window is a process of its own, not part of the resident drawer, so its
+end always lets go of the camera. One is open at a time: it holds a `flock` on
+`greenroom.lock` with its pid in it, and a newer one ends the older first.
+
+**The camera.** ffmpeg reads the V4L2 device (`--device`, else
+`greenroom.device`, else the first capture node in
+`/sys/class/video4linux`) and writes 640x360 frames at 15 a second to a pipe.
+A thread starts it, reads it and reaps it. A camera that is missing, busy or
+silent is said in the picture's place, and the rest of the window works.
+
+ffmpeg leads its own process group and gets SIGKILL when its thread ends
+(`PR_SET_PDEATHSIG`), so it does not outlive a window that crashed. Esc,
+closing the window, SIGTERM and Join all kill the group and wait until it is
+reaped.
+
+**Join** shows with `--join-url`, which must be an `http` or `https` link with
+a host. It stops the camera and the mic, waits until both are reaped (3
+seconds at most, then it says so and opens nothing) and 250 ms more, then
+opens the link and closes. A link Timetable has on its calendar is joined
+through Timetable's daemon, so its `join.workspace`, its `join.opener` and its
+joined mark apply. Any other goes to `xdg-open`, as one argument. An error
+never quotes the link, which can carry a passcode.
+
+**Mic and lights.** The level is `pw-record`'s, marked `stream.monitor` so
+Logbook's own lamp does not count it as an app on the mic. Nothing is written
+to disk. Mute asks Points (`points mute --input`) and the lights ask Coupler
+(`coupler light on|off`); each button is hidden when its program is not there.
+Both are asked again every 3 seconds while the window is open, since they can
+change elsewhere.
+
+Keys: `m` mute, `l` lights, `j` join, `Esc` close.
+
 ## Paths
 
 | Path | What |
 |---|---|
 | `$XDG_RUNTIME_DIR/logbook/logbook.sock` | Daemon socket, mode 0600. |
 | `$XDG_RUNTIME_DIR/logbook/daemon.lock` | Held by the running daemon. |
+| `$XDG_RUNTIME_DIR/logbook/greenroom.lock` | Held by the open green room; has its pid. |
 | `$XDG_RUNTIME_DIR/logbook/live.json` | What records now, with process groups. |
 | `~/.config/logbook/config.toml`, `style.css` | Config and drawer style. |
 | `~/.config/bar-anchor/style.css` | Style for every bar-anchor drawer, under Logbook's own. |
@@ -642,6 +688,9 @@ command = ["claude", "-p", "--model", "sonnet"]
 watch = true
 ignore = []           # binaries or app names
 
+[greenroom]
+device = ""           # the camera ("/dev/video2"); empty is the first one
+
 [drawer]
 width = 440
 max_height = 0.8
@@ -662,6 +711,7 @@ recent = 30           # recordings and dictations listed
 | m | quick mark |
 | n | focus quick-note entry (or open popover) |
 | s | start (via slurp) or stop a screen capture |
+| g | open the green room |
 | Esc, a click outside | close |
 
 The keys are bar-anchor's, the same in every drawer (`bar_anchor::keys`): they

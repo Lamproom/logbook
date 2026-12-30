@@ -6,6 +6,7 @@
 
 pub mod config;
 pub mod dictation;
+pub mod greenroom;
 pub mod library;
 pub mod media;
 pub mod mic;

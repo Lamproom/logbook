@@ -239,6 +239,11 @@ pub fn lock_path() -> PathBuf {
     runtime_dir().join("daemon.lock")
 }
 
+/// Held by the open green room, which writes its pid in it.
+pub fn greenroom_lock() -> PathBuf {
+    runtime_dir().join("greenroom.lock")
+}
+
 /// What is recording right now, and the process groups that do it. A daemon
 /// that starts and finds this file cleans up after one that crashed.
 pub fn live_file() -> PathBuf {

@@ -95,3 +95,11 @@ button.tag-chip {
 button.tag-chip:hover {
   border-color: @ba_accent;
 }
+
+/* ---- green room ---- */
+.panel.greenroom { padding-bottom: 14px; }
+.camera {
+  background: @ba_well;
+  border: 1px solid @ba_border;
+  border-radius: 8px;
+}

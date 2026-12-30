@@ -15,6 +15,7 @@ pub struct Config {
     pub brief: BriefConfig,
     pub timetable: TimetableConfig,
     pub mic: MicConfig,
+    pub greenroom: GreenroomConfig,
     pub drawer: DrawerConfig,
     pub theme: ThemeConfig,
 }
@@ -287,6 +288,14 @@ impl Default for MicConfig {
             ignore: vec![],
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct GreenroomConfig {
+    /// The camera `logbook greenroom` shows (`/dev/video2`); empty is the
+    /// first one there is.
+    pub device: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]

@@ -55,7 +55,7 @@ DRAWER_W = 440  # logbook-core's config.rs: drawer.width
 # drawer.rs's glyphs (Material Design Icons in the Nerd Font).
 MIC, PEOPLE, SCREEN, COPY = "\U000f036c", "\U000f0849", "\U000f0379", "\U000f018f"
 FOLDER, STOP, FLAG, PLAY = "\U000f0770", "\U000f04db", "\U000f023b", "\U000f040a"
-NOTE, PLUS, DOC = "\U000f03eb", "\U000f0415", "\U000f0219"
+NOTE, PLUS, DOC, CAMERA = "\U000f03eb", "\U000f0415", "\U000f0219", "\U000f05a0"
 TABS = ["Now", "Recordings", "Transcripts", "Dictations"]
 
 
@@ -236,7 +236,7 @@ def live(s: Now, tick=None) -> list:
         return [card(rows, "stop")]
     using = bool(s.others)
     return [card([
-        lab_row("Mic", "in use" if using else "closed"),
+        kit.HBox([*lab_row("Mic", "in use" if using else "closed").children, button(CAMERA, "", "flat-chip icon")], 6),
         kit.Label("Logbook is not recording." if using else "Nothing is listening. No app has the mic open.",
                   wrap=True),
         kit.HBox([button(PEOPLE, "Record meeting", "primary", spot="record-meeting"),

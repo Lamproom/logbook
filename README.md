@@ -110,7 +110,16 @@ first, with Copy and Type it again (into the window you were in), Pause, and
 Search and correct (when using the optional `voxtype` backend). <kbd>1</kbd>-<kbd>4</kbd> and <kbd>Tab</kbd> switch tabs,
 <kbd>r</kbd> records a meeting, <kbd>m</kbd> marks, <kbd>n</kbd> marks with a
 note, <kbd>s</kbd> records the
-screen, <kbd>Esc</kbd> closes.
+screen, <kbd>g</kbd> opens the green room, <kbd>Esc</kbd> closes.
+
+**The green room** (`logbook greenroom`, Linux only) is a small window to check
+yourself in before a call: your camera, your mic's level with a mute button,
+and your key lights. The camera needs `ffmpeg`. Mute needs
+[Points](https://github.com/Lamproom/points) and the lights need
+[Coupler](https://github.com/Lamproom/coupler). With `--join-url` it has a Join
+button, which lets go of the camera before it opens the call, so the browser
+finds it free. [Timetable](https://github.com/Lamproom/timetable) 0.9 has a
+button that opens it for your next meeting.
 
 The drawer looks like the other drawers of the suite (bar-anchor's look):
 `~/.config/bar-anchor/style.css` restyles all of them, and
@@ -255,6 +264,8 @@ logbook start | stop [what]          stop with no argument stops everything
 logbook mark [--kind K] [--at S] [NOTE...]
                                      drop a tagged mark and aside at this moment
 logbook mark --prompt                open the anchored quick-note popover
+logbook greenroom [--meeting TITLE] [--join-url URL] [--device PATH]
+                                     check camera, mic and lights before a call
 logbook dictate [toggle|start|stop|cancel|status]
                                      dictate via the configured STT backend
 logbook queue <dir>                  transcribe an old meeting folder

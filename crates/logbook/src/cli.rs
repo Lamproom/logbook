@@ -24,6 +24,9 @@ Usage:
   logbook mark [--kind K] [--at S] [NOTE...]
                                       mark this moment with an optional tag and aside
   logbook mark --prompt [--center]    open the anchored quick-note popover
+  logbook greenroom [--meeting TITLE] [--join-url URL] [--device PATH]
+                                      check your camera, mic and lights before a
+                                      call; Join lets the camera go first
   logbook dictate [toggle|start|stop|cancel|status]
                                       dictate via the configured STT backend
   logbook dictate history [--json]    what was dictated lately
@@ -272,6 +275,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             let note = (!joined.trim().is_empty()).then(|| joined.trim().to_string());
             say_ensuring(Request::Mark { note, kind, at })
         }
+        Some("greenroom") => greenroom(rest),
         Some("dictate") => {
             let (wlist, _) = parse_opts("dictate", rest, false)?;
             let action = wlist.first().copied().unwrap_or("toggle");
@@ -675,6 +679,39 @@ fn open(toggle: bool, args: &[String]) -> Result<i32> {
         Request::Show { anchor }
     })?;
     Ok(0)
+}
+
+/// Becomes the green room's window, a drawer program of its own beside the
+/// resident drawer: it holds the camera, and its end lets go of it.
+#[cfg(target_os = "linux")]
+fn greenroom(args: &[String]) -> Result<i32> {
+    use std::os::unix::process::CommandExt;
+    // Said here, where a shell shows it, before a window opens.
+    logbook_core::greenroom::Opts::parse(args).map_err(|e| anyhow!(e))?;
+    let bin = board_beside_us().unwrap_or_else(|| "logbook-board".into());
+    // A session of its own, so what started it (the drawer, a bar) can end
+    // without it. A shell's job leads its group and keeps its terminal.
+    unsafe {
+        libc::setsid();
+    }
+    let e = std::process::Command::new(&bin)
+        .arg("--greenroom")
+        .args(args)
+        .exec();
+    Err(anyhow!("cannot run {}: {e}", bin.display()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn greenroom(_args: &[String]) -> Result<i32> {
+    Err(anyhow!("the green room is not on this platform yet"))
+}
+
+/// The drawer's program, when it is installed beside this one.
+fn board_beside_us() -> Option<PathBuf> {
+    paths::exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join("logbook-board")))
+        .filter(|p| p.exists())
 }
 
 /// Chooses the region picker honoring `screen.picker` (`auto`, `lineside`, or
@@ -1691,11 +1728,7 @@ fn linux_desktop() {
         }
         None => check(None, "waybar config", "not found"),
     }
-    let board = paths::exe()
-        .ok()
-        .and_then(|e| e.parent().map(|d| d.join("logbook-board")))
-        .filter(|p| p.exists());
-    match board {
+    match board_beside_us() {
         Some(p) => check(Some(true), "drawer", &p.display().to_string()),
         None => check(
             None,

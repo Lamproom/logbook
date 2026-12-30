@@ -1110,6 +1110,7 @@ dependencies = [
  "bar-anchor",
  "gtk4",
  "gtk4-layer-shell",
+ "libc",
  "logbook-core",
  "serde_json",
 ]
