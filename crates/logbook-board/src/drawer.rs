@@ -6,7 +6,8 @@
 use crate::meter::Meter;
 use bar_anchor::drawer::{self as shell, Close, Opening, Options, Presence, ToggleAction};
 use bar_anchor::keys::{self, Nav, NavKeys, Press};
-use bar_anchor::widgets::{clear, label, wrapped, Footer, Header, Notice, Status, Tabs, Tone};
+use bar_anchor::kit;
+use bar_anchor::widgets::{clear, label, wrapped, Header, Notice, Status, Tabs, Tone};
 use bar_anchor::Anchor;
 use gtk::prelude::*;
 use gtk::{gdk, glib};
@@ -78,6 +79,7 @@ fn button(glyph: &str, text: &str, classes: &[&str]) -> gtk::Button {
     let b = gtk::Button::new();
     b.set_child(Some(&row));
     b.set_focus_on_click(false);
+    b.set_valign(gtk::Align::Center);
     for c in classes {
         b.add_css_class(c);
     }
@@ -106,13 +108,16 @@ fn lab_row(left: &str, right: &str) -> gtk::Box {
     row
 }
 
-fn card(classes: &[&str]) -> gtk::Box {
-    let b = gtk::Box::new(gtk::Orientation::Vertical, 7);
-    b.add_css_class("tile");
-    for c in classes {
-        b.add_css_class(c);
-    }
-    b
+/// A card, outlined in its color when it has something to say.
+fn card(tone: Option<Status>) -> gtk::Box {
+    kit::card(
+        tone,
+        if tone.is_some() {
+            kit::Emphasis::Outline
+        } else {
+            kit::Emphasis::Quiet
+        },
+    )
 }
 
 /// The `logbook` binary: next to the drawer, else on PATH.
@@ -175,7 +180,7 @@ fn copy_file(path: &str) -> Result<(), String> {
 /// keeps saying what was true before.
 fn live_sig(s: &Snapshot) -> String {
     format!(
-        "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}",
+        "{:?}|{:?}|{:?}|{:?}|{:?}|{}|{}|{}|{}",
         s.meeting.as_ref().map(|m| {
             (
                 &m.dir,
@@ -193,7 +198,8 @@ fn live_sig(s: &Snapshot) -> String {
         s.stt_backend,
         s.dnd_held,
         s.others().next().is_some(),
-        s.mic_known
+        s.mic_known,
+        s.mic_unwatched
     )
 }
 
@@ -373,12 +379,12 @@ impl Board {
         pages.add_named(&scroll(&transcripts), Some("2"));
         pages.add_named(&scroll(&dictations), Some("3"));
 
-        let footer = Footer::new();
-        footer.set_hints(&[
+        let footer = kit::footer_hints(&[
             ("1-4", "tabs"),
-            ("r", "record meeting"),
-            ("m", "mark"),
+            ("r", "meeting"),
             ("s", "screen"),
+            ("m", "mark"),
+            ("n", "note"),
             ("Esc", "close"),
         ]);
 
@@ -388,7 +394,7 @@ impl Board {
         panel.append(notice.widget());
         panel.append(tabs.widget());
         panel.append(&pages);
-        panel.append(footer.widget());
+        panel.append(&footer);
 
         // Anchored quick-note popover sharing the resident layer-shell Drawer.
         let note_panel = gtk::Box::new(gtk::Orientation::Vertical, 10);
@@ -417,9 +423,11 @@ impl Board {
         note_row.append(&note_save);
         note_panel.append(&note_row);
 
-        let note_footer = Footer::new();
-        note_footer.set_hints(&[("Tab", "tag"), ("Enter", "save"), ("Esc", "cancel")]);
-        note_panel.append(note_footer.widget());
+        note_panel.append(&kit::footer_hints(&[
+            ("Tab", "tag"),
+            ("Enter", "save"),
+            ("Esc", "cancel"),
+        ]));
 
         let mode_stack = gtk::Stack::new();
         mode_stack.set_vhomogeneous(false);
@@ -1007,6 +1015,7 @@ impl Board {
                 Lamp::Transcribing => "transcribing",
                 Lamp::Mic => "mic in use",
                 Lamp::Off => "off air",
+                Lamp::Unknown if s.mic_unwatched => "mic not watched",
                 Lamp::Unknown => "mic unknown",
             },
         );
@@ -1068,7 +1077,7 @@ impl Board {
         ] {
             clear(b);
         }
-        let c = card(&["live"]);
+        let c = card(None);
         c.append(&lab_row("Offline", ""));
         let t = wrapped(
             "The Logbook daemon is not running, so nothing is being recorded and who has the mic is unknown.", &[], None);
@@ -1083,13 +1092,20 @@ impl Board {
             return;
         }
         self.sigs.borrow_mut()[0] = sig;
+        // A new chunk, a mark or a dictation builds the card again, and a
+        // note being typed goes on where it was.
+        let typed = self.inline_entry.borrow().as_ref().map(|e| {
+            let focused = e.state_flags().contains(gtk::StateFlags::FOCUS_WITHIN);
+            (e.text(), e.position(), focused)
+        });
         clear(&self.live);
         let mut clocks = vec![];
         *self.meter_path.borrow_mut() = None;
         *self.inline_entry.borrow_mut() = None;
 
+        let mut typing = None;
         if let Some(m) = &s.meeting {
-            let c = card(&["live", "stop"]);
+            let c = card(Some(Status::Stop));
             let heading = match &m.title {
                 Some(t) => format!("{t} \u{b7} chunk {} \u{b7} {}", m.chunk, m.source),
                 None => format!("Meeting \u{b7} chunk {} \u{b7} {}", m.chunk, m.source),
@@ -1176,6 +1192,7 @@ impl Board {
                 qrow.append(&entry);
                 qrow.append(&add);
                 c.append(&qrow);
+                typing = typed.map(|t| (entry.clone(), t));
                 *self.inline_entry.borrow_mut() = Some(entry);
             }
 
@@ -1208,9 +1225,17 @@ impl Board {
             }
             c.append(&btns);
             self.live.append(&c);
+            if let Some((entry, (text, at, focused))) = typing {
+                entry.set_text(&text);
+                if focused {
+                    // Focus selects it all; the next key must not replace it.
+                    entry.grab_focus_without_selecting();
+                }
+                entry.set_position(at);
+            }
         }
         if let Some(x) = &s.screen {
-            let c = card(&["live", "stop"]);
+            let c = card(Some(Status::Stop));
             c.append(&lab_row(
                 &format!("Screen \u{b7} {}", x.geometry),
                 if s.dnd_held { "dnd on" } else { "" },
@@ -1234,7 +1259,7 @@ impl Board {
             self.live.append(&c);
         }
         for x in &s.saving {
-            let c = card(&["live", "caution"]);
+            let c = card(Some(Status::Caution));
             c.append(&lab_row("Screen \u{b7} saving", "loudness pass"));
             let row = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             let sp = gtk::Spinner::new();
@@ -1245,7 +1270,7 @@ impl Board {
             self.live.append(&c);
         }
         if matches!(s.dictation, Dictation::Recording | Dictation::Transcribing) {
-            let c = card(&["live", "stop"]);
+            let c = card(Some(Status::Stop));
             let typing = s.dictation == Dictation::Transcribing;
             let is_vox = s.stt_backend.as_deref() == Some("voxtype");
             let heading = if is_vox {
@@ -1299,17 +1324,23 @@ impl Board {
             && s.screen.is_none()
             && !matches!(s.dictation, Dictation::Recording | Dictation::Transcribing);
         if idle {
-            let c = card(&["live"]);
+            let c = card(None);
             c.append(&lab_row(
                 "Mic",
                 if s.others().next().is_some() {
                     "in use"
-                } else {
+                } else if s.mic_unwatched {
+                    "not watched"
+                } else if s.mic_known {
                     "closed"
+                } else {
+                    "unknown"
                 },
             ));
             let text = if s.others().next().is_some() {
                 "Logbook is not recording."
+            } else if s.mic_unwatched {
+                "Logbook is not recording. It does not watch other apps, because mic.watch is off."
             } else if s.mic_known {
                 "Nothing is listening. No app has the mic open."
             } else {
@@ -1353,7 +1384,7 @@ impl Board {
         if others.is_empty() {
             return;
         }
-        let c = card(&["others"]);
+        let c = card(None);
         let names: Vec<&str> = others.iter().map(|u| u.name.as_str()).collect();
         c.append(&lab_row("Also using the mic", &names.join(" \u{b7} ")));
         for u in others {
@@ -1394,7 +1425,7 @@ impl Board {
         let Some(j) = job else {
             return;
         };
-        let c = card(&["caution"]);
+        let c = card(Some(Status::Caution));
         let runner = match j.runner.as_deref() {
             Some("switchyard") => "switchyard",
             Some(_) => "lowprio",
@@ -1439,10 +1470,13 @@ impl Board {
         self.work.append(&c);
     }
 
-    /// One recording as a row with its buttons.
+    /// One recording as a row with its buttons: beside it when there are one
+    /// or two, under it when a transcript can go several ways.
     fn row(self: &Rc<Self>, r: &Recording, now: f64) -> gtk::Box {
+        let outer = gtk::Box::new(gtk::Orientation::Vertical, 5);
+        outer.add_css_class("row");
         let row = gtk::Box::new(gtk::Orientation::Horizontal, 10);
-        row.add_css_class("row");
+        outer.append(&row);
         let (glyph, kind) = match r.kind {
             Kind::Meeting => (PEOPLE, "Meeting"),
             Kind::Screen => (SCREEN, "Screen"),
@@ -1450,13 +1484,17 @@ impl Board {
         row.append(&label(glyph, &["glyph", "kind"]));
         let text = gtk::Box::new(gtk::Orientation::Vertical, 1);
         text.set_hexpand(true);
-        let heading = match (&r.kind, &r.title) {
-            (Kind::Meeting, Some(t)) => format!("{t} \u{b7} {}", when(r.started, now)),
-            _ => format!("{kind} \u{b7} {}", when(r.started, now)),
+        // A long title gives way; the date is always there in full.
+        let name = match (&r.kind, &r.title) {
+            (Kind::Meeting, Some(t)) => t.as_str(),
+            _ => kind,
         };
-        let title = label(&heading, &["title"]);
-        title.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.append(&title);
+        let head = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let title = kit::ellipsized(name, &["title"], gtk::pango::EllipsizeMode::End);
+        title.set_hexpand(true);
+        head.append(&title);
+        head.append(&label(&when(r.started, now), &["dim", "small"]));
+        text.append(&head);
         let mut sub = vec![length(r.length)];
         match r.kind {
             Kind::Meeting => {
@@ -1471,113 +1509,110 @@ impl Board {
                         sub.push(plural(r.marks, "mark"));
                     }
                 }
-                sub.push(
-                    match r.transcript {
-                        Transcript::Ready => "transcript ready",
-                        Transcript::Queued => "transcript queued",
-                        Transcript::Running => "transcribing",
-                        Transcript::Failed => "transcript failed",
-                        Transcript::Missing | Transcript::None => "no transcript",
-                    }
-                    .into(),
-                );
+                match r.transcript {
+                    // Its buttons say so.
+                    Transcript::Ready => {}
+                    Transcript::Queued => sub.push("transcript queued".into()),
+                    Transcript::Running => sub.push("transcribing".into()),
+                    Transcript::Failed => sub.push("transcript failed".into()),
+                    Transcript::Missing | Transcript::None => sub.push("no transcript".into()),
+                }
                 if r.followups > 0 {
                     sub.push(plural(r.followups, "follow-up"));
                 }
             }
             Kind::Screen => sub.push(file_name(&r.path)),
         }
-        let s = label(&sub.join(" \u{b7} "), &["dim", "small"]);
-        s.set_ellipsize(gtk::pango::EllipsizeMode::End);
-        text.append(&s);
+        let said = sub.join(" \u{b7} ");
+        let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
+        let s = kit::ellipsized(&said, &["dim", "small"], gtk::pango::EllipsizeMode::End);
+        s.set_hexpand(true);
+        line.append(&s);
         if r.kind == Kind::Meeting {
             let badge = match r.brief {
-                BriefState::Ready => Some(("brief ready", "badge-ready")),
-                BriefState::Queued => Some(("brief queued", "badge-wait")),
-                BriefState::Running => Some(("briefing", "badge-wait")),
-                BriefState::Failed => Some(("brief failed", "badge-fail")),
-                BriefState::None => None,
+                BriefState::Queued => Some(("brief queued", Status::Caution)),
+                BriefState::Running => Some(("briefing", Status::Caution)),
+                BriefState::Failed => Some(("brief failed", Status::Stop)),
+                BriefState::Ready | BriefState::None => None,
             };
-            if let Some((btxt, bcls)) = badge {
-                text.append(&label(btxt, &[bcls]));
+            if let Some((words, tone)) = badge {
+                line.append(&kit::badge(words, Some(tone)));
             }
         }
+        text.append(&line);
         row.append(&text);
 
         let path = r.path.clone();
-        match r.kind {
-            Kind::Meeting => {
-                if r.transcript == Transcript::Ready {
-                    let b = button(COPY, "Agent", &["flat-chip"]);
-                    b.set_tooltip_text(Some("Copy agent handoff packet"));
-                    let p = path.clone();
-                    self.bind(&b, move |d| {
-                        d.run_cli(vec!["copy".into(), p.clone(), "--for-agent".into()])
-                    });
-                    row.append(&b);
-
-                    if let Some(bp) = r.brief_path.clone() {
-                        let b = button(DOC, "Brief", &["flat-chip"]);
-                        b.set_tooltip_text(Some("Copy brief.md"));
-                        self.bind(&b, move |d| d.copy(&bp));
-                        row.append(&b);
-                    }
-                    if let Some(tp) = r.transcript_path.clone() {
-                        let b = button(COPY, "Raw", &["flat-chip"]);
-                        b.set_tooltip_text(Some("Copy raw transcript.md"));
-                        self.bind(&b, move |d| d.copy(&tp));
-                        row.append(&b);
-                    }
-                    if r.brief_path.is_some() && r.sync_note_target.is_some() {
-                        let b = button(SEND, "Sync +", &["flat-chip"]);
-                        b.set_tooltip_text(Some("Append brief bullets to sync note"));
-                        let p = path.clone();
-                        self.bind(&b, move |d| {
-                            d.run_cli(vec!["sync-append".into(), p.clone()])
-                        });
-                        row.append(&b);
-                    } else if matches!(r.brief, BriefState::None | BriefState::Failed) {
-                        let b = button(
-                            NOTE,
-                            if r.brief == BriefState::Failed {
-                                "Retry brief"
-                            } else {
-                                "Brief"
-                            },
-                            &["flat-chip"],
-                        );
-                        b.set_tooltip_text(Some("Queue post-transcribe brief"));
-                        let p = path.clone();
-                        self.bind(&b, move |d| d.ask(Request::QueueBrief { dir: p.clone() }));
-                        row.append(&b);
-                    }
-                } else if matches!(r.transcript, Transcript::Missing | Transcript::Failed) {
-                    let b = button(DOC, "Transcribe", &["flat-chip"]);
-                    let p = path.clone();
-                    self.bind(&b, move |d| d.ask(Request::Queue { dir: p.clone() }));
-                    row.append(&b);
-                }
-                let b = button(FOLDER, "", &["flat-chip", "icon"]);
-                b.set_tooltip_text(Some("Open the folder"));
-                self.bind(&b, move |d| d.launch("xdg-open", &[&path]));
-                row.append(&b);
+        let folder = |dir: String| {
+            let b = button(FOLDER, "", &["flat-chip", "icon"]);
+            b.set_tooltip_text(Some("Open the folder"));
+            self.bind(&b, move |d| d.launch("xdg-open", &[&dir]));
+            b
+        };
+        if r.kind == Kind::Screen {
+            let b = button(PLAY, "Open", &["flat-chip"]);
+            let p = path.clone();
+            self.bind(&b, move |d| d.launch("xdg-open", &[&p]));
+            row.append(&b);
+            let dir = Path::new(&path)
+                .parent()
+                .map(|d| d.display().to_string())
+                .unwrap_or_default();
+            row.append(&folder(dir));
+        } else if r.transcript == Transcript::Ready {
+            let chips = kit::WrapBox::new(6, 5);
+            chips.add_css_class("chips");
+            let chip = |glyph: &str, words: &str, tip: &str| {
+                let b = button(glyph, words, &["flat-chip"]);
+                b.set_tooltip_text(Some(tip));
+                chips.append(&b);
+                b
+            };
+            let b = chip(
+                COPY,
+                "For agent",
+                "Copy the brief, marks and transcript as one packet for an agent",
+            );
+            let p = path.clone();
+            self.bind(&b, move |d| {
+                d.run_cli(vec!["copy".into(), p.clone(), "--for-agent".into()])
+            });
+            if let Some(tp) = r.transcript_path.clone() {
+                let b = chip(COPY, "Transcript", "Copy transcript.md");
+                self.bind(&b, move |d| d.copy(&tp));
             }
-            Kind::Screen => {
-                let b = button(PLAY, "Open", &["flat-chip"]);
+            if let Some(bp) = r.brief_path.clone() {
+                let b = chip(COPY, "Brief", "Copy brief.md");
+                self.bind(&b, move |d| d.copy(&bp));
+            }
+            if r.brief_path.is_some() && r.sync_note_target.is_some() {
+                let b = chip(SEND, "Sync", "Append the brief's bullets to the sync note");
                 let p = path.clone();
-                self.bind(&b, move |d| d.launch("xdg-open", &[&p]));
-                row.append(&b);
-                let dir = Path::new(&path)
-                    .parent()
-                    .map(|d| d.display().to_string())
-                    .unwrap_or_default();
-                let b = button(FOLDER, "", &["flat-chip", "icon"]);
-                b.set_tooltip_text(Some("Open the folder"));
-                self.bind(&b, move |d| d.launch("xdg-open", &[&dir]));
+                self.bind(&b, move |d| {
+                    d.run_cli(vec!["sync-append".into(), p.clone()])
+                });
+            } else if matches!(r.brief, BriefState::None | BriefState::Failed) {
+                let words = if r.brief == BriefState::Failed {
+                    "Retry brief"
+                } else {
+                    "Write brief"
+                };
+                let b = chip(NOTE, words, "Queue a brief written from the transcript");
+                let p = path.clone();
+                self.bind(&b, move |d| d.ask(Request::QueueBrief { dir: p.clone() }));
+            }
+            chips.append(&folder(path));
+            outer.append(&chips);
+        } else {
+            if matches!(r.transcript, Transcript::Missing | Transcript::Failed) {
+                let b = button(DOC, "Transcribe", &["flat-chip"]);
+                let p = path.clone();
+                self.bind(&b, move |d| d.ask(Request::Queue { dir: p.clone() }));
                 row.append(&b);
             }
+            row.append(&folder(path));
         }
-        row
+        outer
     }
 
     fn list_sig(s: &Snapshot, n: usize) -> String {
@@ -1631,7 +1666,7 @@ impl Board {
         self.sigs.borrow_mut()[4] = sig;
         clear(&self.recordings);
         if s.recordings.is_empty() {
-            let c = card(&[]);
+            let c = card(None);
             let t = wrapped(
                 "No recordings yet. Meetings land in their own folder with 15 minute chunks; screen captures land beside your videos.", &[], None);
             c.append(&t);
@@ -1843,7 +1878,7 @@ impl Board {
             }
         }
         if self.transcripts.first_child().is_none() {
-            let c = card(&[]);
+            let c = card(None);
             let t = wrapped(
                 "No meetings yet. When a meeting stops, its transcript is queued and shows up here.", &[], None);
             c.append(&t);
@@ -1890,7 +1925,6 @@ impl Board {
         row.append(&text);
         if !e.text.is_empty() {
             let b = button(COPY, "Copy", &["flat-chip"]);
-            b.set_valign(gtk::Align::Center);
             let id = e.id.clone();
             if native {
                 self.bind(&b, move |d| d.ask(Request::DictateCopy { id: id.clone() }));
@@ -1899,7 +1933,6 @@ impl Board {
             }
             row.append(&b);
             let b = button(KEYBOARD, "", &["flat-chip", "icon"]);
-            b.set_valign(gtk::Align::Center);
             b.set_tooltip_text(Some("Paste it again where you were"));
             let id = e.id.clone();
             if native {
@@ -1950,7 +1983,7 @@ impl Board {
         clear(&self.dictations);
 
         if !h.known {
-            let c = card(&[]);
+            let c = card(None);
             let l = wrapped(
                 if s.stt_backend.as_deref() == Some("voxtype") {
                     "voxtype is not answering. Dictation history needs voxtype 1.3 or newer."
@@ -1970,7 +2003,7 @@ impl Board {
             format!("kept {} days", h.retention_days)
         };
         if !h.enabled || h.paused {
-            let c = card(&[]);
+            let c = card(None);
             c.append(&lab_row(
                 "Dictation history",
                 if h.enabled { "paused" } else { "off" },
@@ -2015,7 +2048,7 @@ impl Board {
 
         if h.entries.is_empty() {
             if h.keeping() {
-                let c = card(&[]);
+                let c = card(None);
                 let l = wrapped(
                     &if h.native {
                         "Nothing dictated yet. Each dictation lands here as Logbook finishes it."

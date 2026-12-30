@@ -2,20 +2,21 @@
    has (the panel, header, tabs, tiles, rows, buttons, notice, footer) and
    defines the @ba_ colors used here. Override anything for every drawer in
    ~/.config/bar-anchor/style.css, or for Logbook alone in
-   ~/.config/logbook/style.css. */
+   ~/.config/logbook/style.css.
+   Sizes are in em of the window's own, which follows `lamproom scale`. */
 
-.small { font-size: 11px; }
-.glyph { font-size: 14px; }
+.small { font-size: 0.85em; }
+.glyph { font-size: 1.08em; }
 
 /* ---- tiles ---- */
 .t-label {
   color: @ba_dim;
-  font-size: 10px;
+  font-size: 0.82em;
   font-weight: bold;
   letter-spacing: 1px;
 }
 .big {
-  font-size: 26px;
+  font-size: 2em;
   font-weight: bold;
   font-feature-settings: "tnum";
 }
@@ -34,8 +35,9 @@ progressbar.prog progress {
 }
 
 /* ---- rows ---- */
-.row .kind { color: @ba_accent; font-size: 16px; }
-.row .title { font-size: 13px; }
+.row .kind { color: @ba_accent; font-size: 1.23em; }
+.row .title { font-size: 1em; }
+.row .chips { margin-left: 26px; }
 button.flat-chip.icon { padding: 2px 7px; }
 
 /* ---- quick-note popover & inline marks ---- */
@@ -48,7 +50,7 @@ button.flat-chip.icon { padding: 2px 7px; }
   border: 1px solid @ba_border;
   border-radius: 6px;
   padding: 5px 8px;
-  font-size: 12.5px;
+  font-size: 0.96em;
 }
 .note-entry:focus-within {
   border-color: @ba_accent;
@@ -59,22 +61,7 @@ button.flat-chip.icon { padding: 2px 7px; }
   border: 1px solid @ba_border;
   border-radius: 6px;
   padding: 2px 7px;
-  font-size: 11px;
-}
-.badge-ready {
-  color: @ba_ok;
-  font-size: 10.5px;
-  font-weight: bold;
-}
-.badge-wait {
-  color: @ba_caution;
-  font-size: 10.5px;
-  font-weight: bold;
-}
-.badge-fail {
-  color: @ba_stop;
-  font-size: 10.5px;
-  font-weight: bold;
+  font-size: 0.85em;
 }
 .marks-well {
   background: @ba_well;
@@ -83,22 +70,22 @@ button.flat-chip.icon { padding: 2px 7px; }
   padding: 6px 8px;
 }
 .mark-line {
-  font-size: 11.5px;
+  font-size: 0.88em;
   color: @ba_fg;
 }
 .mark-ts {
-  font-size: 11px;
+  font-size: 0.85em;
   color: @ba_caution;
   font-feature-settings: "tnum";
 }
 .mark-kind {
-  font-size: 10.5px;
+  font-size: 0.82em;
   color: @ba_accent;
   font-weight: bold;
 }
 button.tag-chip {
   padding: 2px 8px;
-  font-size: 11px;
+  font-size: 0.85em;
   font-weight: bold;
   color: @ba_accent;
   background: @ba_well;
@@ -108,18 +95,3 @@ button.tag-chip {
 button.tag-chip:hover {
   border-color: @ba_accent;
 }
-
-/* ---- bar-anchor v0.7.0 scale presets ---- */
-window.drawer.scale-comfort .small { font-size: 12.5px; }
-window.drawer.scale-comfort .glyph { font-size: 16px; }
-window.drawer.scale-comfort .t-label { font-size: 11.5px; }
-window.drawer.scale-comfort .big { font-size: 30px; }
-window.drawer.scale-comfort .row .kind { font-size: 18.5px; }
-window.drawer.scale-comfort .row .title { font-size: 15px; }
-
-window.drawer.scale-large .small { font-size: 13.5px; }
-window.drawer.scale-large .glyph { font-size: 17.5px; }
-window.drawer.scale-large .t-label { font-size: 12.5px; }
-window.drawer.scale-large .big { font-size: 32.5px; }
-window.drawer.scale-large .row .kind { font-size: 20px; }
-window.drawer.scale-large .row .title { font-size: 16px; }
