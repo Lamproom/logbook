@@ -12,7 +12,7 @@ second chunk, a Mark lands, and Stop hands the meeting to its transcript:
 the lamp goes amber through 1/3, 2/3, 3/3 while the drawer shows the piece
 running in Switchyard, do not disturb ends and the song comes back. When the
 transcript is ready the lamp is frost again, since Chrome still has the mic,
-and the meeting tops the recent list with Copy. Copy is clicked, a click in
+and the meeting tops the recent list with its transcript to copy. That is clicked, a click in
 the notes closes the drawer, and the transcript lands in the notes.
 
 The bar, the drawer's look and the desk come from dot-files' herokit
@@ -55,6 +55,7 @@ DRAWER_W = 440  # logbook-core's config.rs: drawer.width
 # drawer.rs's glyphs (Material Design Icons in the Nerd Font).
 MIC, PEOPLE, SCREEN, COPY = "\U000f036c", "\U000f0849", "\U000f0379", "\U000f018f"
 FOLDER, STOP, FLAG, PLAY = "\U000f0770", "\U000f04db", "\U000f023b", "\U000f040a"
+NOTE, PLUS, DOC = "\U000f03eb", "\U000f0415", "\U000f0219"
 TABS = ["Now", "Recordings", "Transcripts", "Dictations"]
 
 
@@ -63,7 +64,7 @@ def button(glyph: str, text: str, cls=(), spot=None) -> kit.Button:
     button keeps its empty label, so the spacing stays."""
     words = kit.Label(text)
     words.visible = True
-    return kit.Button(kit.HBox([kit.Label(glyph, "glyph"), words], 6), cls, spot=spot)
+    return kit.Button(kit.HBox([kit.Label(glyph, "glyph"), words], 6), cls, spot=spot, valign="center")
 
 
 def lab_row(left: str, right: str = "") -> kit.Box:
@@ -72,8 +73,9 @@ def lab_row(left: str, right: str = "") -> kit.Box:
     return kit.HBox([l] + ([kit.Label(right.upper(), "t-label")] if right else []), 6)
 
 
-def card(children, cls=()) -> kit.Box:
-    return kit.VBox(children, 7, ["tile", *cls])
+def card(children, tone="") -> kit.Box:
+    """bar-anchor's kit::card(): outlined in its color, or quiet."""
+    return kit.VBox(children, 6, ["k-card", *(["k-outline", f"k-{tone}"] if tone else ["k-quiet"])])
 
 
 class Clock(kit.Label):
@@ -145,7 +147,7 @@ class Rec:
     kind: str  # meeting | screen
     when: str  # today 10:02
     sub: str  # 30 min · transcript ready
-    action: str = ""  # Copy | Open | "" (the folder only)
+    action: str = ""  # Copy | Transcribe | Open | "" (the folder only)
 
 
 @dataclass(frozen=True)
@@ -184,15 +186,41 @@ LAMPS = {"off": ("idle", "off air"), "mic": ("frost", "mic in use"), "recording"
 
 def rec_row(r: Rec, i: int) -> kit.Box:
     glyph, kind = (PEOPLE, "Meeting") if r.kind == "meeting" else (SCREEN, "Screen")
-    text = kit.VBox([kit.Label(f"{kind} \u00b7 {r.when}", "title", ellipsize=True),
-                     kit.Label(r.sub, "dim small", ellipsize=True)], 1, hexpand=True)
-    buttons = []
+    head = kit.HBox([kit.Label(kind, "title", hexpand=True, ellipsize=True), kit.Label(r.when, "dim small")], 8)
+    text = kit.VBox([head, kit.Label(r.sub, "dim small", ellipsize=True)], 1, hexpand=True)
+    folder = button(FOLDER, "", "flat-chip icon", spot=f"folder:{i}")
+    row = [kit.Label(glyph, "glyph kind"), text]
     if r.action == "Copy":
-        buttons.append(button(COPY, "Copy", "flat-chip", spot=f"copy:{i}"))
-    elif r.action == "Open":
-        buttons.append(button(PLAY, "Open", "flat-chip", spot=f"open:{i}"))
-    buttons.append(button(FOLDER, "", "flat-chip icon", spot=f"folder:{i}"))
-    return kit.HBox([kit.Label(glyph, "glyph kind"), text, *buttons], 10, "row")
+        chips = [button(COPY, "For agent", "flat-chip", spot=f"agent:{i}"),
+                 button(COPY, "Transcript", "flat-chip", spot=f"copy:{i}"),
+                 button(NOTE, "Write brief", "flat-chip", spot=f"brief:{i}"), folder]
+        return kit.VBox([kit.HBox(row, 10), kit.HBox(chips, 6, "chips")], 5, "row")
+    if r.action == "Transcribe":
+        row.append(button(DOC, "Transcribe", "flat-chip"))
+    if r.action == "Open":
+        row.append(button(PLAY, "Open", "flat-chip", spot=f"open:{i}"))
+    return kit.VBox([kit.HBox([*row, folder], 10)], 5, "row")
+
+
+def footer_hints(hints) -> kit.Box:
+    """bar-anchor's kit::footer_hints(): keycaps with their words."""
+    return kit.HBox([kit.HBox([kit.Label(k, "key"), kit.Label(what, "k-hint-text")], 4) for k, what in hints],
+                    8, "k-footer-hints")
+
+
+def quick_note() -> kit.Box:
+    """render_live()'s row for a typed mark: its kind, the note and Add."""
+    entry = kit.HBox([kit.Label("Quick note aside (press n)...", "dim", hexpand=True, ellipsize=True)], 0, "note-entry",
+                     hexpand=True)
+    entry.node = "entry"
+    return kit.HBox([kit.Button("mark", "tag-chip"), entry,
+                     button(PLUS, "", "flat-chip icon")], 6)
+
+
+def marks_well(marks) -> kit.Box:
+    """drawer.rs marks_well(): the last four, the time and its note."""
+    return kit.VBox([kit.HBox([kit.Label(m, "mark-ts"), kit.Label("(bookmark)", "mark-line", hexpand=True)], 6)
+                     for m in marks[-4:]], 3, "marks-well")
 
 
 def live(s: Now, tick=None) -> list:
@@ -200,12 +228,12 @@ def live(s: Now, tick=None) -> list:
     if s.chunk:
         rows = [lab_row(f"Meeting \u00b7 chunk {s.chunk} \u00b7 default input", "dnd on" if s.dnd else ""),
                 kit.HBox([Clock(s.clock, "big stop", tick, hexpand=True), LevelMeter()], 12)]
+        rows.append(quick_note())
         if s.marks:
-            n = len(s.marks)
-            rows.append(kit.Label(f"{n} mark{'' if n == 1 else 's'} \u00b7 last at {s.marks[-1]}", "dim"))
-        rows.append(kit.HBox([button(STOP, "Stop", "danger", spot="stop"), button(FLAG, "Mark", spot="mark")],
-                             8, "actions"))
-        return [card(rows, ["live", "stop"])]
+            rows.append(marks_well(s.marks))
+        rows.append(kit.HBox([button(STOP, "Stop", "danger", spot="stop"), button(FLAG, "Mark", spot="mark"),
+                              button(NOTE, "Note", spot="note")], 8, "actions"))
+        return [card(rows, "stop")]
     using = bool(s.others)
     return [card([
         lab_row("Mic", "in use" if using else "closed"),
@@ -214,7 +242,7 @@ def live(s: Now, tick=None) -> list:
         kit.HBox([button(PEOPLE, "Record meeting", "primary", spot="record-meeting"),
                   button(SCREEN, "Record screen", spot="record-screen"),
                   button(MIC, "Dictate", spot="dictate")], 8, "actions"),
-    ], ["live"])]
+    ])]
 
 
 def panel(s: Now, tick=None) -> kit.Drawn:
@@ -226,14 +254,14 @@ def panel(s: Now, tick=None) -> kit.Drawn:
             rows.append(kit.HBox([kit.Label(MIC, "glyph frost"),
                                   kit.Label(f"{name} ({app})", hexpand=True, ellipsize=True),
                                   kit.Label(source, "dim", ellipsize=True)], 8))
-        page.append(kit.VBox([card(rows, ["others"])], 0))
+        page.append(kit.VBox([card(rows)], 0))
     if s.job:
         j = s.job
         page.append(kit.VBox([card([
             lab_row(f"Transcribing \u00b7 meeting {j.meeting}", j.runner),
             kit.HBox([kit.Label(f"Piece {j.piece} of {j.total}", hexpand=True), kit.Label(j.eta, "caution")], 8),
             Progress(j.fraction),
-        ], ["caution"])], 0))
+        ], "caution")], 0))
     if s.recent:
         page.append(kit.VBox([lab_row("Recent", f"{s.total} in all")]
                              + [rec_row(r, i) for i, r in enumerate(s.recent[:3])], 6))
@@ -242,7 +270,7 @@ def panel(s: Now, tick=None) -> kit.Drawn:
                    status=status, chip=chip),
         kit.tabs(TABS, "Now", scroll=True),
         kit.VBox(page, 10),
-        kit.footer([("1-4", "tabs"), ("r", "record meeting"), ("m", "mark"), ("s", "screen"), ("Esc", "close")]),
+        footer_hints([("1-4", "tabs"), ("r", "meeting"), ("s", "screen"), ("m", "mark"), ("n", "note"), ("Esc", "close")]),
     ], spacing=12).draw()
 
 
@@ -253,9 +281,9 @@ def panel(s: Now, tick=None) -> kit.Drawn:
 # drawer").
 CHROME = (("chrome", "Google Chrome", "Shure MV7"),)
 OLDER = (
-    Rec("meeting", "today 10:02", "30 min \u00b7 transcript ready", "Copy"),
+    Rec("meeting", "today 10:02", "30 min \u00b7 no transcript", "Transcribe"),
     Rec("screen", "today 09:15", "2:14 \u00b7 recording-20261110-091532.mp4", "Open"),
-    Rec("meeting", "yesterday 14:30", "31 min \u00b7 2 marks \u00b7 transcript ready", "Copy"),
+    Rec("screen", "yesterday 16:40", "0:48 \u00b7 recording-20261109-164011.mp4", "Open"),
 )
 STARTED = "today 14:07"  # 24 minutes before the desk's 14:32
 NEW = Rec("meeting", STARTED, "24 min \u00b7 1 mark \u00b7 transcribing")
@@ -276,7 +304,7 @@ def transcribing(piece: int, fraction: float, eta: str) -> Now:
 # Job.eta(): the time spent so far over the audio done, times the audio left.
 PIECES = (transcribing(1, 0.0, ""), transcribing(2, 600 / 1453, "~1 min left"),
           transcribing(3, 1200 / 1453, "under a minute left"))
-DONE = Now("mic", others=CHROME, recent=(Rec("meeting", STARTED, "24 min \u00b7 1 mark \u00b7 transcript ready", "Copy"),)
+DONE = Now("mic", others=CHROME, recent=(Rec("meeting", STARTED, "24 min \u00b7 1 mark", "Copy"),)
             + OLDER, total=19, today=3)
 
 # The moments dot-files' tour shows (docs/bar/apps.py), and each look by
@@ -332,12 +360,12 @@ ALT = (
     "on its Now tab: the mic is in use and Logbook is not recording, with Record meeting, Record screen and "
     "Dictate, then chrome (Google Chrome) on the Shure MV7, then the three most recent recordings. Record meeting "
     "puts it on air: the lamp turns red with a running clock, do not disturb turns on, so Telegraph's bell "
-    "crosses out and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, Stop "
-    "and Mark. The clock skips ahead into chunk 2, a click on Mark adds 1 mark at 00:24:13, and a click on Stop "
+    "crosses out and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, a field for a note, Stop, Mark "
+    "and Note. The clock skips ahead into chunk 2, a click on Mark lists it at 00:24:13, and a click on Stop "
     "hands the meeting to its transcript: the lamp turns amber and counts 1/3, 2/3, 3/3 while the drawer shows "
     "the pieces running in Switchyard with a progress bar, do not disturb turns off and the song comes back. When "
     "the transcript is ready the lamp is frost again, since Chrome still has the mic, and the meeting from 14:07 "
-    "tops the recent list with Copy. Copy is clicked, a click in the notes closes the drawer, and the transcript "
+    "tops the recent list with its transcript to copy. That is clicked, a click in the notes closes the drawer, and the transcript "
     "lands in the notes."
 )
 
@@ -355,7 +383,7 @@ hero = kit.Hero(T, STILL, ALT, changes={
 })
 # The camera: window title through desk pill (keeping Tannoy visible so DND
 # hiding the song shows, and Telegraph's bell crosses out), tall enough for
-# the transcribing drawer above the 38 px bar.
+# the drawer on air, with a mark, above the 38 px bar.
 VIEW_X, VIEW_R = 309.0, 1447.7
 VIEW_W = VIEW_R - VIEW_X
 VIEW = kit.View(VIEW_X, 1080 - VIEW_W * kit.CANVAS_H / kit.CANVAS_W, VIEW_W)

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Meeting notes are open in Neovide, a call in Chrome has the mic, and Logbook's 5-bar VU meter is frost with the word chrome and a pip on the active workspace. A click on the lamp opens the Logbook drawer on its Now tab: the mic is in use and Logbook is not recording, with Record meeting, Record screen and Dictate, then chrome (Google Chrome) on the Shure MV7, then the three most recent recordings. Record meeting puts it on air: the lamp turns red with a running clock, do not disturb turns on, so Telegraph's bell crosses out and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, Stop and Mark. The clock skips ahead into chunk 2, a click on Mark adds 1 mark at 00:24:13, and a click on Stop hands the meeting to its transcript: the lamp turns amber and counts 1/3, 2/3, 3/3 while the drawer shows the pieces running in Switchyard with a progress bar, do not disturb turns off and the song comes back. When the transcript is ready the lamp is frost again, since Chrome still has the mic, and the meeting from 14:07 tops the recent list with Copy. Copy is clicked, a click in the notes closes the drawer, and the transcript lands in the notes.">
+  <img src="docs/assets/hero.svg" width="100%" alt="A dark desktop under a floating Gantry bar of frosted pills. Meeting notes are open in Neovide, a call in Chrome has the mic, and Logbook's 5-bar VU meter is frost with the word chrome and a pip on the active workspace. A click on the lamp opens the Logbook drawer on its Now tab: the mic is in use and Logbook is not recording, with Record meeting, Record screen and Dictate, then chrome (Google Chrome) on the Shure MV7, then the three most recent recordings. Record meeting puts it on air: the lamp turns red with a running clock, do not disturb turns on, so Telegraph's bell crosses out and Tannoy hides the song, and the drawer shows the meeting with a big red clock, a level meter, a field for a note, Stop, Mark and Note. The clock skips ahead into chunk 2, a click on Mark lists it at 00:24:13, and a click on Stop hands the meeting to its transcript: the lamp turns amber and counts 1/3, 2/3, 3/3 while the drawer shows the pieces running in Switchyard with a progress bar, do not disturb turns off and the song comes back. When the transcript is ready the lamp is frost again, since Chrome still has the mic, and the meeting from 14:07 tops the recent list with its transcript to copy. That is clicked, a click in the notes closes the drawer, and the transcript lands in the notes.">
 </p>
 
 <!-- docs -->
@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/logbook/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/logbook?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.5)-ebcb8b" alt="Early, version 0.5">
+  <img src="https://img.shields.io/badge/status-early%20(0.9)-ebcb8b" alt="Early, version 0.9">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -64,8 +64,8 @@ and three bar icons became one daemon and one lamp:
   a heading right there: `## Mark 2 · 00:31:12`. You can find the decision
   from minute 31 without reading the whole thing.
 - **Do not disturb while recording.** Meetings and screen captures turn
-  swaync's do not disturb on (which also hides Tannoy's song title) and give
-  it back after, unless it was already on.
+  Telegraph's or swaync's do not disturb on (which also hides Tannoy's song
+  title) and give it back after, unless it was already on.
 - **Your dictation, kept.** Logbook keeps an append-only history of every
   dictation, failed and cancelled ones too. The drawer's Dictations tab lists
   it with Copy and Type it again, and turns history on, pauses and resumes it.
@@ -82,6 +82,8 @@ and three bar icons became one daemon and one lamp:
 | Lamp | Means |
 |---|---|
 | dim mic | nothing is listening |
+| dim mic with `?` | Logbook cannot see who has the mic (PipeWire is silent, or `mic.watch` is off) |
+| dim mic with `…` | the daemon is not running; the bar starts it |
 | mic, with the app's name | another app has the mic open |
 | red with a running `00:41:12` | Logbook is recording a meeting or the screen |
 | red, `listening` | Logbook is taking dictation |
@@ -94,7 +96,7 @@ dictate.
 ## What's in the drawer
 
 <p align="center">
-  <img src="docs/assets/drawer.png" width="410" alt="The Logbook drawer open on its Now tab, on air: a meeting recording from the default input with a red running clock, a level meter, two marks, and Stop and Mark buttons. Below it the three most recent recordings, two meetings with their transcripts ready and Copy buttons, and a screen capture with an Open button.">
+  <img src="docs/assets/drawer.png" width="410" alt="The Logbook drawer open on its Now tab, on air: a meeting recording from the default input with a red running clock, a level meter, a field for a quick note, two marks with their times, and Stop, Mark and Note buttons. Below it the three most recent recordings: two meetings with buttons to copy the meeting for an agent, its transcript and its brief, and a screen capture with an Open button.">
 </p>
 
 **Now:** the live recording with its clock, a level meter, Stop and Mark, or
@@ -106,7 +108,8 @@ Transcribe. **Transcripts:** what's queued, what failed (with Retry) and
 every meeting's transcript. **Dictations:** your dictation history, newest
 first, with Copy and Type it again (into the window you were in), Pause, and
 Search and correct (when using the optional `voxtype` backend). <kbd>1</kbd>-<kbd>4</kbd> and <kbd>Tab</kbd> switch tabs,
-<kbd>r</kbd> records a meeting, <kbd>m</kbd> marks, <kbd>s</kbd> records the
+<kbd>r</kbd> records a meeting, <kbd>m</kbd> marks, <kbd>n</kbd> marks with a
+note, <kbd>s</kbd> records the
 screen, <kbd>Esc</kbd> closes.
 
 The drawer looks like the other drawers of the suite (bar-anchor's look):
@@ -115,7 +118,7 @@ The drawer looks like the other drawers of the suite (bar-anchor's look):
 restart.
 
 `logbook status` and `logbook list` print the same in a terminal, and both
-take `--json`.
+take `--json`. `logbook doctor` checks the setup.
 
 ## Install
 
@@ -126,7 +129,10 @@ paru -Sy --pkgbuilds && paru -S lamproom-logbook-bin
 logbook setup --systemd
 ```
 
-Logbook is at 0.8 and runs on Linux with Wayland and PipeWire; Hyprland gets
+After an upgrade, `logbook restart` moves the daemon and the drawer to the new
+version. It refuses while something records.
+
+Logbook is at 0.9 and runs on Linux with Wayland and PipeWire; Hyprland gets
 the exact-icon anchoring. Grab a tarball from the
 [releases](https://github.com/Lamproom/logbook/releases) or build it:
 
@@ -192,6 +198,9 @@ Windows or Mac desktop yet.
 
 ## Put it in your bar
 
+[Gantry](https://github.com/Lamproom/gantry) has Logbook's lamp built in. For
+waybar ([packaging/examples](packaging/examples) has these as files):
+
 ```jsonc
 "custom/logbook": {
   "exec": "~/.local/bin/logbook bar",
@@ -205,7 +214,8 @@ Windows or Mac desktop yet.
 
 Use full paths: a waybar started by systemd usually doesn't have
 `~/.local/bin` on its `PATH`. The class is the lamp (`off`, `mic`,
-`recording`, `dictating`, `processing`, `transcribing`, `offline`):
+`recording`, `dictating`, `processing`, `transcribing`, `unknown`, `offline`),
+plus `problem` when something is wrong:
 
 ```css
 #custom-logbook { color: @dim; }
@@ -215,17 +225,28 @@ Use full paths: a waybar started by systemd usually doesn't have
 #custom-logbook.dictating { animation: logbook-pulse 1s ease-in-out infinite alternate; }
 #custom-logbook.processing,
 #custom-logbook.transcribing { color: @yellow; }
+#custom-logbook.problem { border-bottom: 2px solid @red; }
 @keyframes logbook-pulse { to { opacity: 0.45; } }
 ```
 
 ## Keys
 
-The CLI is the whole interface, so bind what you like. Mine, in Hyprland:
+The CLI is the whole interface, so bind what you like. In Niri:
 
-```lua
-hl.bind("code:192", hl.dsp.exec_cmd("~/.local/bin/logbook toggle meeting"))
-hl.bind("SHIFT + code:192", hl.dsp.exec_cmd("~/.local/bin/logbook mark"))
-hl.bind("SUPER + R", hl.dsp.exec_cmd("~/.local/bin/logbook toggle screen"))
+```kdl
+binds {
+    Mod+M { spawn "logbook" "toggle" "meeting"; }
+    Mod+Shift+M { spawn "logbook" "mark"; }
+    Mod+R { spawn "logbook" "toggle" "screen"; }
+}
+```
+
+In Hyprland:
+
+```ini
+bind = SUPER, M, exec, logbook toggle meeting
+bind = SUPER SHIFT, M, exec, logbook mark
+bind = SUPER, R, exec, logbook toggle screen
 ```
 
 ```
@@ -244,6 +265,9 @@ logbook copy [dir|latest] [--brief|--for-agent|--path]
 logbook followups [dir|latest] [--apply]
 logbook sync-append [dir|latest] [--target PATH] [--dry-run]
 logbook meta [dir|latest] --title T  override a meeting's title
+logbook dictate history [--json]     what was dictated lately
+logbook doctor [--json]              check the setup
+logbook restart                      restart the daemon and the drawer
 ```
 
 ## Where things go
