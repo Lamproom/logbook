@@ -4,6 +4,7 @@
 //! `meeting-record.sh` made have the same layout and list the same way.
 
 use crate::model::{BriefState, Kind, Recording, Transcript};
+use crate::text::shell_word;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -204,15 +205,20 @@ pub struct FollowUp {
     pub project: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cite: Option<String>,
+    /// `logbook followups --apply` has added it to Waybill.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub applied: bool,
 }
 
 impl FollowUp {
-    /// Renders a suggested `waybill add` command (never executed automatically).
+    /// Renders a suggested `waybill add` command (never executed
+    /// automatically). What was said in a meeting is quoted for the shell it
+    /// may be pasted into.
     pub fn waybill_cmd(&self) -> String {
         let mut parts = vec!["waybill add".to_string()];
         if let Some(p) = self.project.as_deref().filter(|s| !s.trim().is_empty()) {
             let proj = p.trim().trim_start_matches('+');
-            parts.push(format!("--project {proj}"));
+            parts.push(format!("--project {}", shell_word(proj)));
         }
         let mut notes = vec![];
         if let Some(o) = self.owner.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -225,12 +231,9 @@ impl FollowUp {
             notes.push(format!("ref: {}", c.trim()));
         }
         if !notes.is_empty() {
-            parts.push(format!(
-                "--note \"{}\"",
-                notes.join(", ").replace('"', "\\\"")
-            ));
+            parts.push(format!("--note {}", shell_word(&notes.join(", "))));
         }
-        parts.push(format!("-- \"{}\"", self.title.replace('"', "\\\"")));
+        parts.push(format!("-- {}", shell_word(&self.title)));
         parts.join(" ")
     }
 }
@@ -301,7 +304,8 @@ pub fn read_marks(dir: &Path) -> Vec<Mark> {
     let Ok(text) = std::fs::read_to_string(dir.join(MARKS)) else {
         return vec![];
     };
-    let mut v: Vec<Mark> = serde_json::from_str::<Vec<Mark>>(&text).unwrap_or_default();
+    let mut json = serde_json::Deserializer::from_str(&text);
+    let mut v = deserialize_marks(&mut json).unwrap_or_default();
     v.retain(|m| m.at.is_finite() && m.at >= 0.0);
     v.sort_by(|a, b| a.at.total_cmp(&b.at));
     for (i, m) in v.iter_mut().enumerate() {
@@ -580,6 +584,13 @@ pub fn written_since(path: &Path, t: f64) -> bool {
         .and_then(|m| m.modified().ok())
         .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
         .is_some_and(|d| d.as_secs_f64() > t)
+}
+
+/// Whether a worker transcribed the meeting after `t`. An edited title or
+/// mark writes `transcript.md` again from the same words, so the words'
+/// own file has to be newer too.
+pub fn transcribed_since(dir: &Path, t: f64) -> bool {
+    written_since(&dir.join(TRANSCRIPT), t) && written_since(&dir.join(SEGMENTS), t)
 }
 
 /// The transcript of a meeting, new name first.

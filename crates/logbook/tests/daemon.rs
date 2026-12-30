@@ -38,13 +38,24 @@ done
 exit 0
 "#;
 
+/// Leaves an MP4 of a second (moov, mvhd), or with `ctl/bad-capture` a file that is
+/// none.
+const CAPTURE: &str = r#"#!/bin/sh
+if [ ! -e "$CTL/bad-capture" ]; then
+  printf '\000\000\000\164moov\000\000\000\154mvhd'
+  printf '\000\000\000\000\000\000\000\000\000\000\000\000\000\000\000\144\000\000\000\144'
+  printf '%080d' 0
+fi
+echo capture
+"#;
+
 const WF_RECORDER: &str = r#"#!/bin/sh
 echo "$@" >> "$CTL/wf-recorder.log"
 for out; do :; done
 stop=0
 trap 'stop=1' INT TERM
 while [ $stop = 0 ]; do sleep 0.1; done
-echo capture > "$out"
+capture > "$out"
 "#;
 
 const GPU_SCREEN_RECORDER: &str = r#"#!/bin/sh
@@ -58,7 +69,7 @@ done
 stop=0
 trap 'stop=1' INT TERM
 while [ $stop = 0 ]; do sleep 0.1; done
-[ -n "$out" ] && echo capture > "$out"
+[ -n "$out" ] && capture > "$out"
 exit 0
 "#;
 
@@ -76,6 +87,17 @@ case $1 in
   -dn) echo true > "$CTL/dnd"; echo true ;;
   -df) [ -e "$CTL/dnd-stuck" ] && exit 1; echo false > "$CTL/dnd"; echo false ;;
 esac
+"#;
+
+/// Answers only when `ctl/telegraph` is there, and then holds that state.
+const TELEGRAPH: &str = r#"#!/bin/sh
+[ "$1" = dnd ] && [ -e "$CTL/telegraph" ] || exit 1
+if [ -n "$2" ]; then
+  echo "$2" > "$CTL/telegraph"
+  echo "do not disturb is $2"
+else
+  cat "$CTL/telegraph"
+fi
 "#;
 
 const TRANSCRIBER: &str = r#"#!/bin/sh
@@ -129,6 +151,9 @@ impl Rig {
             ("pw-record", PW_RECORD),
             ("gpu-screen-recorder", GPU_SCREEN_RECORDER),
             ("wf-recorder", WF_RECORDER),
+            ("capture", CAPTURE),
+            // Never the desktop's own.
+            ("telegraph", TELEGRAPH),
             ("ffmpeg", FFMPEG),
             ("swaync-client", SWAYNC),
             ("transcriber", TRANSCRIBER),
@@ -717,7 +742,8 @@ fn a_stop_during_the_loudness_pass_keeps_the_capture() {
         .flatten()
         .map(|e| std::fs::read_to_string(e.path()).unwrap())
         .collect();
-    assert_eq!(files, ["capture\n"]);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("capture\n"), "{files:?}");
 }
 
 #[test]
@@ -959,7 +985,15 @@ fn the_cli_says_what_it_does_not_take() {
         code(&mut r.command(&["toggle", "--center"])),
         (Some(0), String::new())
     );
-    // PipeWire does not answer here, which doctor calls a failure.
+    // Not watching the mic is a choice; a PipeWire that does not answer, as
+    // here, is what doctor calls a failure.
+    let o = r.command(&["doctor"]).output().unwrap();
+    let said = String::from_utf8_lossy(&o.stdout).into_owned();
+    assert_eq!(o.status.code(), Some(0), "{said}");
+    let file = r.root.join("cfg/config.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(&file, cfg.replace("watch = false", "watch = true")).unwrap();
+    r.until("it watches", |r| r.snap()["mic_unwatched"] != true);
     let o = r.command(&["doctor"]).output().unwrap();
     assert_eq!(o.status.code(), Some(1));
 }
@@ -1250,7 +1284,8 @@ fn screen_backends_and_missing_ffmpeg_skip_loudnorm() {
         .flatten()
         .map(|e| std::fs::read_to_string(e.path()).unwrap())
         .collect();
-    assert_eq!(files, ["capture\n"]);
+    assert_eq!(files.len(), 1);
+    assert!(files[0].ends_with("capture\n"), "{files:?}");
 }
 
 #[test]
@@ -1502,4 +1537,248 @@ fn dictation_cancel_during_http_transcribing_discards_result() {
         entries.iter().any(|e| e["outcome"] == "cancelled"),
         "{entries:?}"
     );
+}
+
+#[test]
+fn telegraph_holds_do_not_disturb_when_it_answers() {
+    let mut r = Rig::new("");
+    std::fs::write(r.root.join("ctl/telegraph"), "off\n").unwrap();
+    r.up();
+    r.meeting();
+    r.until("dnd on", |r| r.read("ctl/telegraph") == "on\n");
+    assert_eq!(r.read("ctl/dnd"), "false\n", "swaync is left alone");
+    // A crash: the next daemon gives it back to the one it was taken from.
+    r.down(libc::SIGKILL);
+    r.up();
+    r.until("dnd off", |r| r.read("ctl/telegraph") == "off\n");
+}
+
+/// Open files of the rig's daemon.
+fn fds(r: &Rig) -> usize {
+    let pid = r.daemon.as_ref().unwrap().id();
+    std::fs::read_dir(format!("/proc/{pid}/fd"))
+        .unwrap()
+        .count()
+}
+
+#[test]
+fn a_subscriber_that_left_is_forgotten() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    nap(500);
+    let before = fds(&r);
+    let subs: Vec<UnixStream> = (0..20)
+        .map(|_| {
+            let mut s = UnixStream::connect(r.root.join("run/logbook.sock")).unwrap();
+            s.write_all(b"{\"cmd\":\"subscribe\",\"kind\":\"bar\"}\n")
+                .unwrap();
+            s
+        })
+        .collect();
+    r.until("they are all in", |r| fds(r) >= before + 20);
+    drop(subs);
+    // Nothing changed meanwhile, so nothing was sent to find out by.
+    r.until("they are all gone", |r| fds(r) <= before + 2);
+}
+
+#[test]
+fn a_next_chunk_that_does_not_start_is_not_tried_without_pause() {
+    let mut r = Rig::new("dnd = false\nchunk = 10");
+    // Only the rig's folder is on PATH: a pw-record taken out of it must not
+    // be found anywhere else.
+    let bin = r.root.join("bin");
+    for tool in ["head", "sleep", "tr", "stat", "cat", "nice"] {
+        std::os::unix::fs::symlink(Path::new("/usr/bin").join(tool), bin.join(tool)).unwrap();
+    }
+    let mut c = r.command(&["daemon"]);
+    c.env("PATH", &bin)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    r.start(c);
+    let dir = r.meeting();
+    std::fs::rename(bin.join("pw-record"), bin.join("kept")).unwrap();
+    r.until("the next chunk fails", |r| r.snap()["problem"].is_string());
+    // Processor time of the daemon and its children, in ticks of 10 ms.
+    let pid = r.daemon.as_ref().unwrap().id();
+    let ticks = || -> u64 {
+        let s = std::fs::read_to_string(format!("/proc/{pid}/stat")).unwrap();
+        let rest = s.rsplit_once(')').unwrap().1;
+        rest.split_whitespace()
+            .skip(11)
+            .take(4)
+            .map(|n| n.parse::<u64>().unwrap())
+            .sum()
+    };
+    let t = ticks();
+    nap(2000);
+    assert!(ticks() - t < 20, "{} ticks in 2 s", ticks() - t);
+    // The one before records on, and the next one starts once it can.
+    assert_eq!(r.snap()["meeting"]["chunk"], 1);
+    std::fs::rename(bin.join("kept"), bin.join("pw-record")).unwrap();
+    r.until("the next chunk", |r| r.snap()["meeting"]["chunk"] == 2);
+    r.until("nothing is wrong", |r| r.snap()["problem"].is_null());
+    r.cmd("stop", "meeting");
+    r.transcribed(&dir);
+}
+
+#[test]
+fn a_capture_that_does_not_play_is_not_a_saved_one() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    r.ctl("bad-capture");
+    r.cmd("start", "screen");
+    nap(300);
+    r.cmd("stop", "screen");
+    r.until("it says so", |r| {
+        r.read("ctl/notify.log").contains("Screen recording failed")
+    });
+    assert!(!r.read("ctl/notify.log").contains("Screen recording saved"));
+    assert!(r.snap()["problem"]
+        .as_str()
+        .unwrap()
+        .contains("does not play"));
+    // The drawer said it, and closes.
+    r.ask(json!({"cmd":"board_visible","visible":true}));
+    assert!(r.snap()["problem"].is_string());
+    r.ask(json!({"cmd":"board_visible","visible":false}));
+    r.until("it is said", |r| r.snap()["problem"].is_null());
+}
+
+#[test]
+fn what_is_wrong_with_a_meeting_outlives_a_dictation() {
+    let mut r = Rig::new("dnd = false");
+    script(&r.root.join("bin/fake-stt"), "#!/bin/sh\necho hello\n");
+    let root = r.root.display().to_string();
+    let file = r.root.join("cfg/config.toml");
+    let cfg = std::fs::read_to_string(&file).unwrap();
+    std::fs::write(
+        &file,
+        format!("{cfg}[stt]\nbackend = \"cmd\"\ncommand = [\"{root}/bin/fake-stt\"]\n"),
+    )
+    .unwrap();
+    r.ctl("mute");
+    r.up();
+    r.cmd("start", "meeting");
+    let wrong = |r: &Rig| {
+        r.snap()["problem"]
+            .as_str()
+            .is_some_and(|p| p.contains("records nothing"))
+    };
+    r.until("it says so", wrong);
+    assert_eq!(r.ask(json!({"cmd":"dictate_start"}))["ok"], true);
+    assert!(wrong(&r), "{:#}", r.snap());
+    r.ask(json!({"cmd":"dictate_cancel"}));
+    r.ask(json!({"cmd":"board_visible","visible":false}));
+    assert!(wrong(&r), "it still records nothing");
+}
+
+#[test]
+fn a_crash_that_ended_a_meeting_is_said() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    r.meeting();
+    r.down(libc::SIGKILL);
+    r.up();
+    r.until("the notification", |r| {
+        r.read("ctl/notify.log").contains("Meeting recording ended")
+    });
+    assert!(r.snap()["problem"]
+        .as_str()
+        .unwrap()
+        .contains("stopped unexpectedly"));
+}
+
+#[test]
+fn status_keeps_dictations_out_and_doctor_speaks_json() {
+    let mut r = Rig::new("dnd = false");
+    r.up();
+    let json = |r: &Rig, args: &[&str]| -> Value {
+        let o = r.command(args).output().unwrap();
+        serde_json::from_slice(&o.stdout).unwrap()
+    };
+    let s = json(&r, &["status", "--json"]);
+    assert!(s["history"].is_object());
+    assert!(s["history"].get("entries").is_none(), "{s}");
+    assert_eq!(s["lamp"], "unknown", "nobody watches the mic");
+    assert!(json(&r, &["dictate", "history", "--json"]).is_array());
+    let d = json(&r, &["doctor", "--json"]);
+    assert!(d["ok"].is_boolean());
+    assert!(d["checks"][0]["level"].is_string(), "{d}");
+}
+
+#[test]
+fn restart_waits_for_a_recording_and_then_swaps_the_daemon() {
+    let mut r = Rig::new("dnd = false");
+    // Not the desktop's units.
+    script(&r.root.join("bin/systemctl"), "#!/bin/sh\nexit 1\n");
+    r.up();
+    r.cmd("start", "screen");
+    let o = r.command(&["restart"]).output().unwrap();
+    assert!(!o.status.success());
+    assert!(String::from_utf8_lossy(&o.stderr).contains("recording"));
+    r.cmd("stop", "screen");
+    r.until("it is saved", |r| {
+        r.snap()["saving"].as_array().unwrap().is_empty()
+    });
+    // Reaped here, or the old one would stay as a zombie of this process.
+    let mut old = r.daemon.take().unwrap();
+    let o = r.command(&["restart"]).output().unwrap();
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(old.wait().unwrap().success());
+    assert!(r.try_ask(json!({"cmd":"ping"})).is_some());
+    // The new one is nobody's child here.
+    let live = r.command(&["restart"]).output().unwrap();
+    assert!(live.status.success());
+    let me = r.root.join("run");
+    for p in std::fs::read_dir("/proc").unwrap().flatten() {
+        let env = std::fs::read(p.path().join("environ")).unwrap_or_default();
+        let ours = String::from_utf8_lossy(&env)
+            .split('\0')
+            .any(|v| v == format!("LOGBOOK_RUNTIME_DIR={}", me.display()));
+        if let (true, Ok(pid)) = (ours, p.file_name().to_string_lossy().parse::<i32>()) {
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
+    }
+    r.until("it is gone", |r| r.try_ask(json!({"cmd":"ping"})).is_none());
+}
+
+#[test]
+fn a_sync_note_keeps_its_symlink_and_a_file_that_is_no_text() {
+    let r = Rig::new("dnd = false");
+    let dir = old_meeting(&r, "2026-12-24_10-00-00");
+    std::fs::write(dir.join("transcript.md"), "# m\n").unwrap();
+    std::fs::write(
+        dir.join("brief.json"),
+        r#"{"meeting_id":"m","title":"T","generated_at":"2026-12-24T10:30:00Z",
+            "source_sha256":"0","summary":["One."],
+            "sync_note":{"path":"","bullets":["A bullet."]}}"#,
+    )
+    .unwrap();
+    let append = |to: &Path| {
+        r.command(&[
+            "sync-append",
+            dir.to_str().unwrap(),
+            "--target",
+            to.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap()
+    };
+    let real = r.root.join("real.md");
+    let link = r.root.join("link.md");
+    std::fs::write(&real, "# Log\n").unwrap();
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    let o = append(&link);
+    assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stderr));
+    assert!(link.symlink_metadata().unwrap().is_symlink());
+    let now = std::fs::read_to_string(&real).unwrap();
+    assert!(
+        now.starts_with("# Log\n") && now.contains("A bullet."),
+        "{now}"
+    );
+
+    let latin = r.root.join("latin.md");
+    std::fs::write(&latin, b"caf\xe9\n").unwrap();
+    assert!(!append(&latin).status.success());
+    assert_eq!(std::fs::read(&latin).unwrap(), b"caf\xe9\n");
 }

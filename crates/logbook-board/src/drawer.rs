@@ -248,7 +248,7 @@ fn lamp_status(lamp: Lamp) -> Status {
         Lamp::Recording | Lamp::Dictating => Status::Stop,
         Lamp::Processing | Lamp::Transcribing => Status::Caution,
         Lamp::Mic => Status::Frost,
-        Lamp::Off => Status::Idle,
+        Lamp::Off | Lamp::Unknown => Status::Idle,
     }
 }
 
@@ -1007,6 +1007,7 @@ impl Board {
                 Lamp::Transcribing => "transcribing",
                 Lamp::Mic => "mic in use",
                 Lamp::Off => "off air",
+                Lamp::Unknown => "mic unknown",
             },
         );
         let t = self.now();

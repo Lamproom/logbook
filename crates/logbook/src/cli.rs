@@ -26,6 +26,7 @@ Usage:
   logbook mark --prompt [--center]    open the anchored quick-note popover
   logbook dictate [toggle|start|stop|cancel|status]
                                       dictate via the configured STT backend
+  logbook dictate history [--json]    what was dictated lately
   logbook queue <dir>                 queue a meeting folder for a transcript
   logbook transcribe <dir>            transcribe a meeting folder now
   logbook brief [dir|latest]          generate brief.md + brief.json (preserves raw)
@@ -42,7 +43,9 @@ Usage:
   logbook list [--json]               recent recordings
   logbook bar                         the waybar/Gantry module (prints JSON lines)
   logbook status [--json]             what is recording and who has the mic
-  logbook doctor                      check the setup
+  logbook doctor [--json]             check the setup
+  logbook restart                     restart the daemon and the drawer (an
+                                      upgrade needs it), unless one records
   logbook setup [--systemd]           add transcribe + brief tasks to Switchyard,
                                       and with --systemd a user service
   logbook daemon                      run the daemon in the foreground
@@ -58,7 +61,7 @@ const DIRECT: &str = if cfg!(windows) {
     "under lowprio"
 };
 
-/// The drawer and the Linux desktop's helpers (systemd, swaync, waybar,
+/// The drawer and the Linux desktop's helpers (systemd, do not disturb, waybar,
 /// compositor IPC) are Linux only for now.
 const LINUX: bool = cfg!(target_os = "linux");
 
@@ -81,7 +84,7 @@ fn flags(command: &str) -> &'static [&'static str] {
         "copy" => &["--brief", "--for-agent", "--path"],
         "followups" => &["--apply"],
         "sync-append" => &["--dry-run"],
-        "list" | "ls" | "status" => &["--json"],
+        "list" | "ls" | "status" | "doctor" | "dictate" => &["--json"],
         "setup" => &["--systemd"],
         _ => &[],
     }
@@ -282,8 +285,9 @@ pub fn run(args: &[String]) -> Result<i32> {
                     println!("{}", s.dictation.as_str());
                     Ok(0)
                 }
+                "history" => dictate_history(flag(rest, "--json")),
                 other => Err(anyhow!(
-                    "unknown dictate action `{other}` (use toggle, start, stop, cancel, or status)"
+                    "unknown dictate action `{other}` (use toggle, start, stop, cancel, status, or history)"
                 )),
             }
         }
@@ -343,12 +347,8 @@ pub fn run(args: &[String]) -> Result<i32> {
                 .ok_or_else(|| anyhow!("usage: logbook meta [dir|latest] --title <TITLE>"))?;
             let dir = match wlist.first().copied() {
                 None => None,
-                Some("latest") => Some(
-                    resolve_meeting(Some("latest"), false)?
-                        .display()
-                        .to_string(),
-                ),
-                Some(d) => Some(d.to_string()),
+                // The daemon has a working folder of its own.
+                Some(d) => Some(resolve_meeting(Some(d), false)?.display().to_string()),
             };
             say_ensuring(Request::SetTitle { dir, title })
         }
@@ -366,7 +366,11 @@ pub fn run(args: &[String]) -> Result<i32> {
         }
         Some("doctor") => {
             let _ = parse_opts("doctor", rest, false)?;
-            doctor()
+            doctor(flag(rest, "--json"))
+        }
+        Some("restart") => {
+            let _ = parse_opts("restart", rest, false)?;
+            restart()
         }
         Some("setup") => {
             let _ = parse_opts("setup", rest, false)?;
@@ -518,6 +522,67 @@ fn service_installed() -> bool {
 #[cfg(not(target_os = "linux"))]
 fn service_installed() -> bool {
     false
+}
+
+/// Asks the daemon to end and waits until it has let go of its lock. Its
+/// socket goes before that, while it still ends its children and gives back
+/// do not disturb, and a daemon started then would find the lock held.
+#[cfg(unix)]
+fn end_daemon(pid: i32) -> Result<()> {
+    unsafe {
+        libc::kill(pid, libc::SIGTERM);
+    }
+    for _ in 0..400 {
+        // Free, or a bar has started the next one already.
+        if logbook_core::transport::lock_is_free() || daemon_pid().is_some_and(|p| p != pid) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    Err(anyhow!("the daemon (pid {pid}) does not end"))
+}
+
+/// Ends the running daemon and starts the installed one. The drawer is the
+/// daemon's child and goes with it.
+fn restart() -> Result<i32> {
+    if !cfg!(unix) {
+        return Err(anyhow!(
+            "restart is not on this platform yet; end the logbook process and run any command"
+        ));
+    }
+    if let Some(s) = snapshot() {
+        let busy = s.meeting.is_some()
+            || s.screen.is_some()
+            || !s.saving.is_empty()
+            || matches!(s.dictation, Dictation::Recording | Dictation::Transcribing);
+        if busy {
+            return Err(anyhow!(
+                "Logbook is recording or saving; stop that first, then restart"
+            ));
+        }
+    }
+    #[cfg(unix)]
+    if let Some(pid) = daemon_pid() {
+        // The unit's daemon, not one a bar or a shell started.
+        let of_unit = std::process::Command::new("systemctl")
+            .args(["--user", "show", "-p", "MainPID", "--value", SERVICE])
+            .stderr(std::process::Stdio::null())
+            .output()
+            .is_ok_and(|o| String::from_utf8_lossy(&o.stdout).trim() == pid.to_string());
+        if of_unit {
+            let done = std::process::Command::new("systemctl")
+                .args(["--user", "restart", SERVICE])
+                .status()?;
+            if !done.success() {
+                return Err(anyhow!("systemctl could not restart {SERVICE}"));
+            }
+        } else {
+            end_daemon(pid)?;
+        }
+    }
+    ensure_daemon()?;
+    println!("restarted");
+    Ok(0)
 }
 
 /// Starts the daemon when it is not running, through systemd when the user
@@ -931,19 +996,29 @@ fn to_clipboard(text: &[u8]) -> Result<()> {
             }
         }
     }
-    to_clipboard_tool(text)
+    to_clipboard_tool(text, false)
 }
 
 /// Puts text on the clipboard via platform helper (`wl-copy` on Linux,
-/// `pbcopy` on macOS).
+/// `pbcopy` on macOS). `private` asks clipboard histories not to keep it,
+/// where the helper can (wl-copy 2.3).
 #[cfg(unix)]
-pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
+pub(crate) fn to_clipboard_tool(text: &[u8], private: bool) -> Result<()> {
+    if private && cfg!(target_os = "linux") && run_copy(text, &["--sensitive"]).is_ok() {
+        return Ok(());
+    }
+    run_copy(text, &[])
+}
+
+#[cfg(unix)]
+fn run_copy(text: &[u8], args: &[&str]) -> Result<()> {
     let tool = if cfg!(target_os = "macos") {
         "pbcopy"
     } else {
         "wl-copy"
     };
     let mut child = std::process::Command::new(tool)
+        .args(args)
         .stdin(std::process::Stdio::piped())
         .spawn()
         .map_err(|e| anyhow!("cannot run {tool}: {e}"))?;
@@ -961,7 +1036,7 @@ pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
 
 /// Puts text on the Windows clipboard as Unicode text.
 #[cfg(windows)]
-pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
+pub(crate) fn to_clipboard_tool(text: &[u8], _private: bool) -> Result<()> {
     use windows_sys::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
     };
@@ -1000,6 +1075,26 @@ pub(crate) fn to_clipboard_tool(text: &[u8]) -> Result<()> {
     Ok(())
 }
 
+fn dictate_history(json: bool) -> Result<i32> {
+    let h = snapshot_ensuring()?.history;
+    if json {
+        println!("{}", serde_json::to_string_pretty(&h.entries)?);
+        return Ok(0);
+    }
+    if h.entries.is_empty() {
+        println!("Nothing dictated is kept.");
+    }
+    let t = now();
+    for e in &h.entries {
+        println!(
+            "{:<18} {}",
+            time::when(e.started, t),
+            e.text.replace('\n', " ")
+        );
+    }
+    Ok(0)
+}
+
 fn status(json: bool) -> Result<i32> {
     let Some(s) = snapshot() else {
         if json {
@@ -1012,7 +1107,13 @@ fn status(json: bool) -> Result<i32> {
         return Ok(1);
     };
     if json {
-        println!("{}", serde_json::to_string_pretty(&s)?);
+        // What was dictated is private, and nobody who asks for the status
+        // expects it in there: `logbook dictate history --json` has it.
+        let mut v = serde_json::to_value(&s)?;
+        if let Some(h) = v.get_mut("history").and_then(|h| h.as_object_mut()) {
+            h.remove("entries");
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
         return Ok(0);
     }
     let row = |k: &str, v: &str| println!("{k:<12}{v}");
@@ -1086,7 +1187,9 @@ fn status(json: bool) -> Result<i32> {
             format!("{state} ({src}) \u{b7} {kept}")
         },
     );
-    if !s.mic_known {
+    if s.mic_unwatched {
+        row("mic", "not watched (mic.watch is off)");
+    } else if !s.mic_known {
         row("mic", &format!("unknown ({})", crate::micwatch::SILENT));
     } else if s.mic.is_empty() {
         row("mic", "closed");
@@ -1156,27 +1259,35 @@ fn status(json: bool) -> Result<i32> {
     Ok(0)
 }
 
-/// Whether a [`check`] failed, for `doctor`'s exit code.
-static FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-fn check(ok: Option<bool>, what: &str, detail: &str) {
-    let tag = match ok {
-        Some(true) => "ok  ",
-        Some(false) => {
-            FAILED.store(true, std::sync::atomic::Ordering::Relaxed);
-            "fail"
-        }
-        None => "info",
-    };
-    if detail.is_empty() {
-        println!("{tag} {what}");
-    } else {
-        println!("{tag} {what}: {detail}");
-    }
+/// One line of `doctor`.
+#[derive(serde::Serialize)]
+struct Check {
+    name: String,
+    /// `ok`, `fail` or `info`.
+    level: &'static str,
+    detail: String,
 }
 
-fn doctor() -> Result<i32> {
-    FAILED.store(false, std::sync::atomic::Ordering::Relaxed);
+/// What `doctor` found so far.
+static CHECKS: std::sync::Mutex<Vec<Check>> = std::sync::Mutex::new(vec![]);
+
+fn check(ok: Option<bool>, what: &str, detail: &str) {
+    let level = match ok {
+        Some(true) => "ok",
+        Some(false) => "fail",
+        None => "info",
+    };
+    CHECKS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(Check {
+            name: what.into(),
+            level,
+            detail: detail.into(),
+        });
+}
+
+fn doctor(json: bool) -> Result<i32> {
     let (cfg, err) = Config::load();
     match err {
         Some(e) => {
@@ -1232,13 +1343,20 @@ fn doctor() -> Result<i32> {
                 "not found; loudness pass skipped (optional)",
             ),
         }
-        match paths::which("swaync-client") {
-            Some(_) => check(
+        match crate::dnd::Dnd::find() {
+            _ if !(cfg.meeting.dnd || cfg.screen.dnd) => {
+                check(None, "do not disturb", "turned off in the config")
+            }
+            Some((via, _)) => check(
                 Some(true),
-                "swaync-client",
-                "do not disturb while recording",
+                "do not disturb",
+                &format!("{}, while recording", via.name()),
             ),
-            None => check(None, "swaync-client", "not found (optional)"),
+            None => check(
+                None,
+                "do not disturb",
+                "neither Telegraph nor swaync answers, so notifications show while recording",
+            ),
         }
         #[cfg(target_os = "linux")]
         match crate::clipboard::probe() {
@@ -1462,9 +1580,11 @@ fn doctor() -> Result<i32> {
     );
     if let Some(s) = snapshot() {
         check(
-            Some(s.mic_known),
+            (!s.mic_unwatched).then_some(s.mic_known),
             crate::micwatch::NAME,
-            &if s.mic_known {
+            &if s.mic_unwatched {
+                "mic.watch is off; the lamp cannot say when an app has the mic".to_string()
+            } else if s.mic_known {
                 "the lamp sees every app on the mic".to_string()
             } else {
                 format!(
@@ -1497,8 +1617,21 @@ fn doctor() -> Result<i32> {
             paths::tilde(&cfg.screen_dir())
         ),
     );
-    let failed = FAILED.load(std::sync::atomic::Ordering::Relaxed);
-    Ok(if failed { 1 } else { 0 })
+    let checks = std::mem::take(&mut *CHECKS.lock().unwrap_or_else(|e| e.into_inner()));
+    let ok = checks.iter().all(|c| c.level != "fail");
+    if json {
+        let all = serde_json::json!({ "ok": ok, "checks": checks });
+        println!("{}", serde_json::to_string_pretty(&all)?);
+    } else {
+        for c in &checks {
+            if c.detail.is_empty() {
+                println!("{:<4} {}", c.level, c.name);
+            } else {
+                println!("{:<4} {}: {}", c.level, c.name, c.detail);
+            }
+        }
+    }
+    Ok(if ok { 0 } else { 1 })
 }
 
 /// What Logbook does only on Linux for now, and what stands in for it.
@@ -1514,7 +1647,15 @@ const NOT_YET: [(&str, &str); 3] = [
     ("systemd", "`logbook bar` or any command starts the daemon"),
 ];
 
-/// The Linux desktop's parts: Hyprland, waybar and the drawer.
+/// bar-anchor finds Gantry by its socket, which Windows has none of.
+fn gantry_runs() -> bool {
+    #[cfg(unix)]
+    return bar_anchor::gantry::running();
+    #[cfg(not(unix))]
+    false
+}
+
+/// The Linux desktop's parts: the compositor, the bar and the drawer.
 fn linux_desktop() {
     match bar_anchor::compositor() {
         Some(name) => check(
@@ -1529,6 +1670,8 @@ fn linux_desktop() {
         ),
     }
     match logbook_core::waybar::config_path() {
+        // Gantry reads a config of its own, and has Logbook's lamp built in.
+        _ if gantry_runs() => check(Some(true), "bar", "Gantry runs"),
         Some(p) => {
             let text = std::fs::read_to_string(&p).unwrap_or_default();
             let has = text.contains("logbook bar");
@@ -1623,15 +1766,31 @@ fn setup(systemd: bool) -> Result<i32> {
             && snapshot().is_some_and(|s| s.meeting.is_none() && s.screen.is_none())
         {
             if let Some(pid) = daemon_pid() {
-                unsafe {
-                    libc::kill(pid, libc::SIGTERM);
-                }
-                std::thread::sleep(Duration::from_millis(500));
+                end_daemon(pid)?;
             }
         }
         let _ = setup::systemctl(&["enable", "--now", SERVICE]);
     }
     Ok(0)
+}
+
+/// The pid of the process holding the daemon socket.
+#[cfg(all(unix, not(target_os = "linux")))]
+fn daemon_pid() -> Option<i32> {
+    use std::os::unix::io::AsRawFd;
+    let s = logbook_core::transport::connect().ok()?;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    let r = unsafe {
+        libc::getsockopt(
+            s.as_raw_fd(),
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    (r == 0 && pid > 0).then_some(pid)
 }
 
 /// The pid of the process holding the daemon socket.

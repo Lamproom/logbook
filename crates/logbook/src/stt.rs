@@ -3,12 +3,13 @@
 use crate::proc::{self, Sig};
 use anyhow::{anyhow, Context, Result};
 use logbook_core::config::Config;
-use logbook_core::dictation::clean_whisper_output;
+use logbook_core::dictation::{clean_whisper_output, one_line};
 use logbook_core::paths;
+use logbook_core::text::clip;
 use std::io::Read;
 use std::path::Path;
 use std::process::Stdio;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const MIN_HTTP_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_HTTP_TIMEOUT: Duration = Duration::from_secs(3600);
@@ -204,15 +205,25 @@ pub fn resolve_backend(cfg: &Config) -> ResolvedStt {
     )
 }
 
-/// Transcribes a single WAV file using the configured STT backend.
+/// Transcribes a meeting's WAV file with the configured STT backend, a line
+/// for each it gave.
 pub fn transcribe_wav(cfg: &Config, wav: &Path) -> Result<String> {
-    transcribe_wav_tracked(cfg, wav, None, |_| {})
+    run_backend(cfg, wav, None, |_| {})
 }
 
-/// Transcribes a single WAV file with an optional deadline and callback
-/// receiving the spawned child process group id (for cancel and shutdown
-/// cleanup).
+/// Transcribes a dictation, as one line, with an optional deadline and a
+/// callback receiving the spawned child process group id (for cancel and
+/// shutdown cleanup).
 pub fn transcribe_wav_tracked(
+    cfg: &Config,
+    wav: &Path,
+    timeout: Option<Duration>,
+    on_pid: impl FnOnce(Option<i32>),
+) -> Result<String> {
+    run_backend(cfg, wav, timeout, on_pid).map(|t| one_line(&t))
+}
+
+fn run_backend(
     cfg: &Config,
     wav: &Path,
     timeout: Option<Duration>,
@@ -301,24 +312,17 @@ fn run_cmd_tracked(
     on_pid(Some(owned.pid()));
     let stdout_buf = DrainBuf::spawn(owned.child.stdout.take());
     let stderr_buf = DrainBuf::spawn(owned.child.stderr.take());
-    let deadline = timeout.map(|t| Instant::now() + t);
     let status = loop {
-        if let Some(s) = owned.try_wait() {
+        if let Some(s) = owned.wait_within(timeout.unwrap_or(Duration::from_secs(3600))) {
             break s;
         }
-        if let Some(dl) = deadline {
-            if Instant::now() >= dl {
-                owned.stop(Sig::Term, Duration::from_secs(2));
-                owned.signal(Sig::Kill);
-                let _ = stdout_buf.collect(Duration::from_secs(2));
-                let _ = stderr_buf.collect(Duration::from_secs(2));
-                return Err(anyhow!(
-                    "{prog} timed out after {} s",
-                    timeout.unwrap_or_default().as_secs()
-                ));
-            }
+        if let Some(t) = timeout {
+            owned.stop(Sig::Term, Duration::from_secs(2));
+            owned.signal(Sig::Kill);
+            let _ = stdout_buf.collect(Duration::from_secs(2));
+            let _ = stderr_buf.collect(Duration::from_secs(2));
+            return Err(anyhow!("{prog} timed out after {} s", t.as_secs()));
         }
-        std::thread::sleep(Duration::from_millis(25));
     };
     // Tear down any background descendant holding stdout/stderr open.
     owned.signal(Sig::Kill);
@@ -359,11 +363,12 @@ fn make_agent(timeout: Duration) -> ureq::Agent {
 fn build_multipart(
     boundary: &str,
     filename: &str,
-    wav_bytes: &[u8],
+    wav: &mut impl Read,
+    wav_len: usize,
     model: &str,
     language: &str,
-) -> Vec<u8> {
-    let mut body = Vec::with_capacity(wav_bytes.len() + 512);
+) -> std::io::Result<Vec<u8>> {
+    let mut body = Vec::with_capacity(wav_len + 1024);
     let safe_name = filename.replace(['"', '\r', '\n'], "_");
     body.extend_from_slice(
         format!(
@@ -373,7 +378,7 @@ fn build_multipart(
         )
         .as_bytes(),
     );
-    body.extend_from_slice(wav_bytes);
+    wav.read_to_end(&mut body)?;
     body.extend_from_slice(
         format!(
             "\r\n--{boundary}\r\n\
@@ -393,17 +398,35 @@ fn build_multipart(
         );
     }
     body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
-    body
+    Ok(body)
 }
 
-fn parse_http_transcription(raw: &str) -> String {
+/// What a server that answered 200 heard. One that answers JSON says it in
+/// `text`; an answer without it is an error some servers send with a 200, and
+/// is never what was said. Anything that is not JSON is the text itself.
+fn parse_http_transcription(raw: &str) -> Result<String> {
+    use serde_json::Value;
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
-        if let Some(t) = v.get("text").and_then(|x| x.as_str()) {
-            return clean_whisper_output(t);
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(Value::Object(v)) => match v.get("text") {
+            Some(Value::String(t)) => Ok(clean_whisper_output(t)),
+            _ => {
+                let e = v.get("error").or_else(|| v.get("detail"));
+                let why = e
+                    .and_then(|e| e.get("message").or(Some(e)))
+                    .map(|e| e.as_str().map_or_else(|| e.to_string(), String::from));
+                Err(match why {
+                    Some(w) => anyhow!("STT HTTP endpoint said: {}", clip(&w, 200)),
+                    None => anyhow!("STT HTTP endpoint answered without a transcript"),
+                })
+            }
+        },
+        Ok(Value::Array(_) | Value::Null) => {
+            Err(anyhow!("STT HTTP endpoint answered without a transcript"))
         }
+        Ok(Value::String(t)) => Ok(clean_whisper_output(&t)),
+        _ => Ok(clean_whisper_output(trimmed)),
     }
-    clean_whisper_output(trimmed)
 }
 
 fn redact(msg: &str, secret: Option<&str>) -> String {
@@ -420,7 +443,9 @@ fn run_http(
     language: &str,
     wav: &Path,
 ) -> Result<String> {
-    let wav_bytes = std::fs::read(wav).with_context(|| format!("cannot read {}", wav.display()))?;
+    let unread = || format!("cannot read {}", wav.display());
+    let mut file = std::fs::File::open(wav).with_context(unread)?;
+    let wav_len = file.metadata().with_context(unread)?.len() as usize;
     let filename = wav
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -430,7 +455,8 @@ fn run_http(
         .unwrap_or_default()
         .as_nanos();
     let boundary = format!("----logbook-{}-{nonce:x}", std::process::id());
-    let payload = build_multipart(&boundary, &filename, &wav_bytes, model, language);
+    let payload = build_multipart(&boundary, &filename, &mut file, wav_len, model, language)
+        .with_context(unread)?;
 
     let key_owned = match api_key_env {
         Some(var) => {
@@ -446,7 +472,7 @@ fn run_http(
     };
     let key = key_owned.as_deref();
 
-    let agent = make_agent(http_timeout_for_wav(wav_bytes.len()));
+    let agent = make_agent(http_timeout_for_wav(wav_len));
     let mut req = agent.post(url).header(
         "Content-Type",
         &format!("multipart/form-data; boundary={boundary}"),
@@ -465,7 +491,7 @@ fn run_http(
         .limit(MAX_HTTP_BYTES)
         .read_to_string()
         .map_err(|e| anyhow!("{}", redact(&e.to_string(), key)))?;
-    Ok(parse_http_transcription(&text))
+    parse_http_transcription(&text).map_err(|e| anyhow!("{}", redact(&e.to_string(), key)))
 }
 
 #[cfg(test)]
@@ -542,7 +568,15 @@ mod tests {
 
     #[test]
     fn builds_multipart_and_parses_http_response() {
-        let body = build_multipart("bnd", "clip.wav", b"RIFFdata", "whisper-1", "en");
+        let body = build_multipart(
+            "bnd",
+            "clip.wav",
+            &mut &b"RIFFdata"[..],
+            8,
+            "whisper-1",
+            "en",
+        )
+        .unwrap();
         let s = String::from_utf8_lossy(&body);
         assert!(s.contains("--bnd\r\n"));
         assert!(s.contains("name=\"file\"; filename=\"clip.wav\""));
@@ -552,13 +586,27 @@ mod tests {
         assert!(s.ends_with("--bnd--\r\n"));
 
         assert_eq!(
-            parse_http_transcription(r#"{"text":"  [BLANK_AUDIO] hello world  "}"#),
+            parse_http_transcription(r#"{"text":"  [BLANK_AUDIO] hello world  "}"#).unwrap(),
             "hello world"
         );
         assert_eq!(
-            parse_http_transcription("read_audio_data: 0\nplain response\n"),
+            parse_http_transcription("read_audio_data: 0\nplain response\n").unwrap(),
             "plain response"
         );
+        assert_eq!(parse_http_transcription("42").unwrap(), "42");
+        // A server's error is not what was said.
+        for (raw, said) in [
+            (
+                r#"{"error":"failed to process audio"}"#,
+                "failed to process",
+            ),
+            (r#"{"error":{"message":"no model"}}"#, "no model"),
+            (r#"{"segments":[]}"#, "without a transcript"),
+            ("[]", "without a transcript"),
+        ] {
+            let e = parse_http_transcription(raw).unwrap_err().to_string();
+            assert!(e.contains(said), "{raw}: {e}");
+        }
     }
 
     #[test]
@@ -598,7 +646,7 @@ mod tests {
         let wav = std::env::temp_dir().join(format!("logbook-stt-setsid-{}", std::process::id()));
         std::fs::write(&wav, b"RIFF").unwrap();
 
-        let t0 = Instant::now();
+        let t0 = std::time::Instant::now();
         let argv = vec![
             "sh".to_string(),
             "-c".to_string(),

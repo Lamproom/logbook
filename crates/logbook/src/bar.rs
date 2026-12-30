@@ -33,6 +33,10 @@ fn others(s: &Snapshot) -> String {
 
 fn tooltip(s: &Snapshot) -> String {
     let mut t: Vec<String> = vec![];
+    if let Some(p) = &s.problem {
+        t.push(format!("Problem: {}", clip(p, 200)));
+    }
+    let said = t.len();
     if let Some(m) = &s.meeting {
         let marks = match m.marks.len() {
             0 => String::new(),
@@ -124,12 +128,18 @@ fn tooltip(s: &Snapshot) -> String {
     for u in s.others() {
         t.push(format!("{} has the mic open ({})", u.name, u.source));
     }
-    if t.is_empty() {
-        t.push(if s.mic_known {
-            "Mic closed. No app is listening.".into()
+    // Said beside a recording too: another app may be listening in.
+    if !s.mic_known {
+        t.push(if s.mic_unwatched {
+            "Not watching which apps use the mic (mic.watch is off)".into()
         } else {
-            "Mic closed as far as Logbook knows (PipeWire is not answering)".into()
+            format!(
+                "Cannot tell which apps use the mic: {}",
+                crate::micwatch::SILENT
+            )
         });
+    } else if t.len() == said {
+        t.push("Mic closed. No app is listening.".into());
     }
     escape(&t.join("\n"))
 }
@@ -179,11 +189,15 @@ pub fn line(s: &Snapshot, cfg: &Config, levels: &[f64]) -> BarLine {
             let who = if b.show_app { others(s) } else { String::new() };
             (text(&b.icon_mic, &who), vec!["mic".into()])
         }
+        Lamp::Unknown => (text(&b.icon_off, "?"), vec!["unknown".into()]),
         Lamp::Off => (b.icon_off.clone(), vec!["off".into()]),
     };
     // Something else holds the mic while Logbook records: say so in CSS.
     if lamp != Lamp::Mic && s.others().next().is_some() {
         class.push("shared".into());
+    }
+    if s.problem.is_some() {
+        class.push("problem".into());
     }
     let (elapsed, levels_out, marks_out, marks_count, actions) = if let Some(m) = &s.meeting {
         let dur = (s.now - m.started).max(1.0);
@@ -236,10 +250,22 @@ pub fn line(s: &Snapshot, cfg: &Config, levels: &[f64]) -> BarLine {
             vec![],
             vec![],
             None,
-            vec![],
+            vec![BarAction {
+                id: "stop".into(),
+                icon: "stop".into(),
+                label: None,
+                tooltip: Some("Stop screen capture".into()),
+                cmd: "logbook stop screen".into(),
+                tone: Some("red".into()),
+            }],
         )
     } else {
-        (None, vec![], vec![], None, vec![])
+        // A dictation's own mic: a muted one must not look heard.
+        let heard = match s.dictation {
+            Dictation::Recording => levels.to_vec(),
+            _ => vec![],
+        };
+        (None, heard, vec![], None, vec![])
     };
     BarLine {
         text: txt,
@@ -257,7 +283,7 @@ pub fn line(s: &Snapshot, cfg: &Config, levels: &[f64]) -> BarLine {
 /// What the bar shows while the daemon cannot be reached.
 pub fn offline() -> BarLine {
     BarLine {
-        text: Config::default().bar.icon_off,
+        text: text(&Config::default().bar.icon_off, "\u{2026}"),
         class: vec!["offline".into()],
         alt: "offline".into(),
         tooltip: "The Logbook daemon is not running".into(),
@@ -401,13 +427,49 @@ mod tests {
         assert_eq!(l.text, "R 00:00:05");
         assert_eq!(l.class, ["recording", "screen"]);
         assert_eq!(l.elapsed, Some(5));
-        assert!(l.actions.is_empty());
+        assert_eq!(l.actions.len(), 1);
+        assert_eq!(l.actions[0].cmd, "logbook stop screen");
         assert!(l.tooltip.contains("Saving"));
     }
 
+    /// A mic nobody can see is not a closed one, and neither is a dead
+    /// daemon.
     #[test]
-    fn offline_is_not_a_lamp() {
+    fn not_knowing_does_not_look_closed() {
+        let off = line(&with_lamp(snap()), &Config::default(), &[]).text;
         assert_eq!(offline().class, ["offline"]);
+        assert_ne!(offline().text, off);
+        let mut s = snap();
+        s.mic_known = false;
+        let l = line(&with_lamp(s.clone()), &Config::default(), &[]);
+        assert_eq!(l.class, ["unknown"]);
+        assert_ne!(l.text, off);
+        assert!(!l.tooltip.contains("closed"), "{}", l.tooltip);
+        s.mic_unwatched = true;
+        let l = line(&with_lamp(s), &Config::default(), &[]);
+        assert!(l.tooltip.contains("mic.watch"), "{}", l.tooltip);
+    }
+
+    #[test]
+    fn a_problem_shows_beside_a_red_lamp() {
+        let mut s = snap();
+        s.meeting = Some(Meeting::default());
+        s.problem = Some("pw-record is running but records nothing".into());
+        let l = line(&with_lamp(s), &Config::default(), &[]);
+        assert_eq!(l.class, ["recording", "meeting", "problem"]);
+        assert!(l.tooltip.starts_with("Problem: pw-record"));
+    }
+
+    #[test]
+    fn only_a_dictation_that_listens_has_levels() {
+        let mut s = snap();
+        s.dictation = Dictation::Recording;
+        let l = line(&with_lamp(s.clone()), &Config::default(), &[0.1, 0.2]);
+        assert_eq!(l.levels, [0.1, 0.2]);
+        s.dictation = Dictation::Transcribing;
+        assert!(line(&with_lamp(s), &Config::default(), &[0.1])
+            .levels
+            .is_empty());
     }
 
     /// 0.4.0 put three 85-character node names in the bar and pushed

@@ -159,7 +159,10 @@ fn run_command(cmd: &[String], prompt: &str) -> Result<String> {
 }
 
 fn work(dir: &Path) -> Result<BriefData> {
-    let (cfg, _) = Config::load();
+    let (cfg, broken) = Config::load();
+    if let Some(e) = broken {
+        return Err(anyhow!("the config cannot be read: {e}"));
+    }
     let tx_path = library::transcript(dir)
         .ok_or_else(|| anyhow!("{} has no transcript.md yet", paths::tilde(dir)))?;
     let raw_tx = std::fs::read_to_string(&tx_path)
@@ -228,6 +231,16 @@ fn work(dir: &Path) -> Result<BriefData> {
         })
         .unwrap_or_default();
 
+    // Made again, it does not offer what is in Waybill already.
+    let before = library::read_brief_json(dir).unwrap_or_default();
+    let mut follow_ups = parsed.follow_ups.clone();
+    for f in &mut follow_ups {
+        f.applied = before
+            .follow_ups
+            .iter()
+            .any(|b| b.applied && b.title.trim() == f.title.trim());
+    }
+
     let brief = BriefData {
         meeting_id,
         title,
@@ -239,7 +252,7 @@ fn work(dir: &Path) -> Result<BriefData> {
         summary: parsed.summary,
         decisions: parsed.decisions,
         open_questions: parsed.open_questions,
-        follow_ups: parsed.follow_ups,
+        follow_ups,
         sync_note,
     };
 
@@ -337,7 +350,20 @@ pub fn sync_append(dir: &Path, target_override: Option<&str>, dry_run: bool) -> 
     let marker = format!("<!-- logbook:meeting id={} -->", brief.meeting_id);
     let block = format_sync_block(dir, &brief);
 
-    let existing = std::fs::read_to_string(&target).unwrap_or_default();
+    // The note itself, not a link to it: the rename below would put a file
+    // in the link's place.
+    let target = match std::fs::canonicalize(&target) {
+        Ok(p) => p,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !target.is_symlink() => target,
+        Err(e) => return Err(anyhow!("cannot read {}: {e}", paths::tilde(&target))),
+    };
+    // Only a note that is not there is an empty one. Any other failure would
+    // write the block over what could not be read.
+    let existing = match std::fs::read_to_string(&target) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(anyhow!("cannot read {}: {e}", paths::tilde(&target))),
+    };
     if existing.contains(&marker) {
         return Ok(format!(
             "already appended {} to {}",
@@ -369,6 +395,9 @@ pub fn sync_append(dir: &Path, target_override: Option<&str>, dry_run: bool) -> 
             .unwrap_or_else(|| "sync".into())
     ));
     std::fs::write(&tmp, next)?;
+    if let Ok(m) = std::fs::metadata(&target) {
+        std::fs::set_permissions(&tmp, m.permissions())?;
+    }
     std::fs::rename(tmp, &target)?;
 
     if let Some(sn) = brief.sync_note.as_mut() {
@@ -392,15 +421,20 @@ pub fn sync_append(dir: &Path, target_override: Option<&str>, dry_run: bool) -> 
 }
 
 /// Lists candidate Waybill follow-ups from `brief.json`, and with `apply`
-/// invokes `waybill add` for each item.
+/// invokes `waybill add` for each item it has not added before.
 pub fn followups(dir: &Path, apply: bool) -> Result<i32> {
-    let brief = library::read_brief_json(dir)
+    let mut brief = library::read_brief_json(dir)
         .ok_or_else(|| anyhow!("{} has no brief.json yet", paths::tilde(dir)))?;
     if brief.follow_ups.is_empty() {
         println!("No candidate follow-ups.");
         return Ok(0);
     }
-    for f in &brief.follow_ups {
+    for i in 0..brief.follow_ups.len() {
+        let f = &brief.follow_ups[i];
+        if f.applied {
+            println!("# in Waybill already: {}", f.title.trim());
+            continue;
+        }
         if !apply {
             println!("{}", f.waybill_cmd());
             continue;
@@ -435,6 +469,9 @@ pub fn followups(dir: &Path, apply: bool) -> Result<i32> {
         }
         let line = String::from_utf8_lossy(&out.stdout);
         print!("{line}");
+        // At once: should the next one fail, a retry does not repeat this.
+        brief.follow_ups[i].applied = true;
+        library::write_brief_json(dir, &brief)?;
     }
     Ok(0)
 }

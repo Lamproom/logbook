@@ -36,6 +36,7 @@ pub fn make_id(started: f64, seq: u64) -> String {
 pub fn append_entry(path: &Path, entry: &DictationEntry) -> Result<()> {
     use std::io::{Read, Seek, SeekFrom};
 
+    let _g = WRITING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
@@ -74,26 +75,47 @@ pub fn append_entry(path: &Path, entry: &DictationEntry) -> Result<()> {
     Ok(())
 }
 
-fn read_entries(path: &Path) -> Vec<DictationEntry> {
-    let Ok(raw) = std::fs::read_to_string(path) else {
-        return vec![];
-    };
-    raw.lines()
+/// Every line of the history that says something, oldest first, one at a
+/// time: the file grows for as long as it is kept.
+fn lines(path: &Path) -> impl Iterator<Item = String> {
+    use std::io::BufRead;
+    std::fs::File::open(path)
+        .ok()
+        .into_iter()
+        .flat_map(|f| {
+            std::io::BufReader::new(f)
+                .split(b'\n')
+                .map_while(|l| l.ok())
+        })
+        // A line that is no text is one broken line, not the end of the file.
+        .map(|l| String::from_utf8_lossy(&l).into_owned())
         .filter(|l| !l.trim().is_empty())
-        .filter_map(|l| serde_json::from_str::<DictationEntry>(l).ok())
-        .collect()
 }
 
 /// Loads native dictation history as `model::History`, newest first, capped at
-/// `limit.max(1)`. A missing file yields an empty known native history.
-pub fn load_history(path: &Path, enabled: bool, paused: bool, limit: usize) -> History {
-    let all = read_entries(path);
-    let count = u32::try_from(all.len()).unwrap_or(u32::MAX);
+/// `limit.max(1)`. A missing file yields an empty known native history. Only
+/// the newest are held or parsed.
+pub fn load_history(
+    path: &Path,
+    enabled: bool,
+    paused: bool,
+    limit: usize,
+    retention_days: u32,
+) -> History {
     let take = limit.max(1);
-    let entries = all
-        .into_iter()
+    let mut newest = std::collections::VecDeque::new();
+    let mut count = 0u32;
+    for l in lines(path).filter(|l| serde_json::from_str::<serde::de::IgnoredAny>(l).is_ok()) {
+        count = count.saturating_add(1);
+        if newest.len() == take {
+            newest.pop_front();
+        }
+        newest.push_back(l);
+    }
+    let entries = newest
+        .iter()
         .rev()
-        .take(take)
+        .filter_map(|l| serde_json::from_str::<DictationEntry>(l).ok())
         .map(|e| Dictated {
             id: e.id,
             started: time::rfc3339(&e.started_at).unwrap_or(0.0),
@@ -110,15 +132,59 @@ pub fn load_history(path: &Path, enabled: bool, paused: bool, limit: usize) -> H
         native: true,
         enabled,
         paused,
-        retention_days: 0,
+        retention_days,
         count,
         entries,
     }
 }
 
-/// Finds an entry by exact id, searching newest first.
+/// Finds an entry by exact id, the newest when there are several.
 pub fn find_entry(path: &Path, id: &str) -> Option<DictationEntry> {
-    read_entries(path).into_iter().rev().find(|e| e.id == id)
+    lines(path)
+        .filter(|l| l.contains(id))
+        .filter_map(|l| serde_json::from_str::<DictationEntry>(&l).ok())
+        .filter(|e| e.id == id)
+        .last()
+}
+
+/// Held while the history file is written, so no dictation is added to a file
+/// that is being replaced.
+static WRITING: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Drops the dictations from before `cutoff` (Unix seconds). They are in the
+/// order they were made, so a file whose first is newer is left alone, and
+/// one whose time cannot be read is kept.
+pub fn prune(path: &Path, cutoff: f64) -> std::io::Result<()> {
+    use std::io::BufRead;
+    let old = |l: &[u8]| {
+        serde_json::from_slice::<DictationEntry>(l)
+            .ok()
+            .and_then(|e| time::rfc3339(&e.started_at))
+            .is_some_and(|t| t < cutoff)
+    };
+    let _g = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    if !lines(path).next().is_some_and(|l| old(l.as_bytes())) {
+        return Ok(());
+    }
+    let tmp = path.with_extension("jsonl.tmp");
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = std::io::BufWriter::new(opts.open(&tmp)?);
+    // Read as it is, and an error stops this before the file is replaced.
+    for l in std::io::BufReader::new(std::fs::File::open(path)?).split(b'\n') {
+        let l = l?;
+        if !l.is_empty() && !old(&l) {
+            out.write_all(&l)?;
+            out.write_all(b"\n")?;
+        }
+    }
+    out.into_inner().map_err(|e| e.into_error())?.sync_all()?;
+    std::fs::rename(tmp, path)
 }
 
 const NOISE_TOKENS: &[&str] = &[
@@ -184,8 +250,14 @@ fn collapse_spaces(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// What was dictated, as the one line it is typed as.
+pub fn one_line(text: &str) -> String {
+    collapse_spaces(text)
+}
+
 /// Cleans stdout from `whisper-cli` (and compatible CLI engines) by dropping
-/// diagnostic preamble lines and conservative silence/noise markers.
+/// diagnostic preamble lines and conservative silence/noise markers. A line it
+/// printed stays a line: a transcript makes each a paragraph.
 pub fn clean_whisper_output(raw: &str) -> String {
     let mut kept = vec![];
     for raw_line in raw.lines() {
@@ -203,7 +275,7 @@ pub fn clean_whisper_output(raw: &str) -> String {
         }
         kept.push(line);
     }
-    collapse_spaces(&kept.join(" "))
+    kept.join("\n")
 }
 
 #[cfg(test)]
@@ -225,7 +297,11 @@ Hello,   [silence]  world. [MUSIC]
 (laughter)
 (inaudible)
 ";
-        assert_eq!(clean_whisper_output(raw), "Hello, world. How are you?");
+        assert_eq!(clean_whisper_output(raw), "Hello, world.\nHow are you?");
+        assert_eq!(
+            one_line(&clean_whisper_output(raw)),
+            "Hello, world. How are you?"
+        );
         assert_eq!(clean_whisper_output("[BLANK_AUDIO]\n(silence)\n"), "");
         assert_eq!(
             clean_whisper_output("read_audio_data: 0\n(background music)\n"),
@@ -241,13 +317,41 @@ Hello,   [silence]  world. [MUSIC]
     }
 
     #[test]
+    fn pruning_drops_the_old_and_nothing_else() {
+        let root = std::env::temp_dir().join(format!("logbook-prune-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("h.jsonl");
+        let line = |id: &str, at: &str| {
+            format!(
+                r#"{{"id":"{id}","started_at":"{at}","duration_secs":1.0,"text":"t","outcome":"delivered"}}"#
+            )
+        };
+        let mut body = line("a", "2026-11-01T10:00:00Z").into_bytes();
+        body.extend(b"\n\xff broken\n");
+        body.extend(line("b", "2026-11-20T10:00:00Z").into_bytes());
+        body.push(b'\n');
+        std::fs::write(&file, &body).unwrap();
+        let day = |d: &str| time::rfc3339(&format!("2026-{d}T00:00:00Z")).unwrap();
+
+        prune(&file, day("10-01")).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), body);
+        prune(&file, day("11-10")).unwrap();
+        let left = std::fs::read(&file).unwrap();
+        assert!(left.starts_with(b"\xff broken\n"));
+        let h = load_history(&file, true, false, 9, 30);
+        assert_eq!((h.count, h.entries[0].id.as_str()), (1, "b"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn jsonl_history_roundtrips_newest_first() {
         let root = std::env::temp_dir().join(format!("logbook-dict-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let file = root.join("nested").join("dictation-history.jsonl");
 
         // Missing file returns known empty native history.
-        let empty = load_history(&file, true, false, 10);
+        let empty = load_history(&file, true, false, 10, 0);
         assert!(empty.known && empty.native && empty.enabled && !empty.paused);
         assert_eq!(empty.count, 0);
         assert!(empty.entries.is_empty());
@@ -280,7 +384,7 @@ Hello,   [silence]  world. [MUSIC]
         drop(f);
         append_entry(&file, &e2).unwrap();
 
-        let h = load_history(&file, true, false, 1);
+        let h = load_history(&file, true, false, 1, 0);
         assert!(h.known && h.native);
         assert_eq!(h.count, 2);
         assert_eq!(h.entries.len(), 1);

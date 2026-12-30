@@ -19,6 +19,7 @@
 //! it is open, and a crash while stopping is cleaned up like any other.
 
 use crate::capture::Recorder;
+use crate::dnd::Dnd;
 use crate::proc::{self, Owned, Sig};
 use crate::queue::{Ended, Queue, Saw};
 use anyhow::{anyhow, Result};
@@ -63,7 +64,7 @@ const SILENT: Duration = Duration::from_secs(5);
 /// counts as an app like any other: it opens the mic just before it says so.
 const VOX_GRACE: Duration = Duration::from_secs(1);
 /// How often, and how many times, to try to give back do not disturb when
-/// swaync does not answer.
+/// the notification daemon does not answer.
 const DND_RETRY: Duration = Duration::from_secs(10);
 const DND_TRIES: u32 = 6;
 /// Less audio than this is no recording.
@@ -86,6 +87,9 @@ struct MeetingRun {
     rotating: bool,
     /// Recorders in a row that failed.
     deaths: u32,
+    /// Next chunks in a row that did not start while the one before records
+    /// on. They end no meeting, but each try waits longer.
+    misses: u32,
     /// When to try again after one did.
     retry_at: Option<Instant>,
     /// The problem shown is about this meeting's recorder, and goes when a
@@ -125,6 +129,39 @@ impl Growth {
         }
         !std::mem::replace(&mut self.silent, now.duration_since(self.since) >= SILENT)
             && self.silent
+    }
+}
+
+/// What a problem is about. Each is cleared by its own part of Logbook: a
+/// dictation that starts says nothing about a meeting that records nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum About {
+    Meeting,
+    Screen,
+    Dictation,
+    Dnd,
+}
+
+#[derive(Default)]
+struct Problems(BTreeMap<About, String>);
+
+impl Problems {
+    fn set(&mut self, about: About, what: impl Into<String>) {
+        self.0.insert(about, what.into());
+    }
+
+    fn clear(&mut self, about: About) {
+        self.0.remove(&about);
+    }
+
+    fn get(&self, about: About) -> Option<&String> {
+        self.0.get(&about)
+    }
+
+    /// All of them in one line.
+    fn said(&self) -> Option<String> {
+        let all: Vec<&str> = self.0.values().map(String::as_str).collect();
+        (!all.is_empty()).then(|| all.join(" \u{b7} "))
     }
 }
 
@@ -179,6 +216,35 @@ struct Live {
     /// Captures in their loudness pass.
     saving: Vec<String>,
     dnd_held: bool,
+    /// Whose do not disturb that is; before 0.9 it was always swaync's.
+    dnd_via: Option<Dnd>,
+    /// When each group's leader started, so a pid the system gave to another
+    /// program since is left alone.
+    began: BTreeMap<i32, u64>,
+}
+
+impl Live {
+    fn pgids(&self) -> Vec<i32> {
+        [
+            self.meeting_pgid,
+            self.screen_pgid,
+            self.dictate_pgid,
+            self.transcribe_pgid,
+            self.brief_pgid,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(self.other_pgids.iter().copied())
+        .collect()
+    }
+
+    /// Whether `pgid` may still be the group this was written about.
+    fn ours(&self, pgid: i32) -> bool {
+        match (self.began.get(&pgid), proc::started(pgid)) {
+            (Some(then), Some(now)) => *then == now,
+            _ => true,
+        }
+    }
 }
 
 struct State {
@@ -222,10 +288,12 @@ struct State {
     /// voxtype's dictation history, as it last answered.
     history: History,
     dnd_held: bool,
+    /// Whose it is while held.
+    dnd_via: Option<Dnd>,
     /// When to try again to give it back, and how often that failed.
     dnd_retry: Option<Instant>,
     dnd_tries: u32,
-    problem: Option<String>,
+    problems: Problems,
     snap: Snapshot,
     levels: Vec<f64>,
     bar_line: String,
@@ -241,10 +309,38 @@ struct State {
 
 #[derive(Default)]
 struct Outbox {
-    boards: Vec<Stream>,
-    bars: Vec<Stream>,
+    boards: Vec<Sub>,
+    bars: Vec<Sub>,
+    next_id: u64,
     bar_seq: u64,
     snap_seq: u64,
+}
+
+/// Somebody who asked to be told.
+struct Sub {
+    id: u64,
+    to: Stream,
+}
+
+impl Outbox {
+    /// Adds a subscriber, and says which it is for [`Outbox::drop_sub`].
+    fn add(&mut self, kind: SubKind, to: Stream) -> u64 {
+        self.next_id += 1;
+        let sub = Sub {
+            id: self.next_id,
+            to,
+        };
+        match kind {
+            SubKind::Board => self.boards.push(sub),
+            SubKind::Bar => self.bars.push(sub),
+        }
+        self.next_id
+    }
+
+    fn drop_sub(&mut self, id: u64) {
+        self.boards.retain(|s| s.id != id);
+        self.bars.retain(|s| s.id != id);
+    }
 }
 
 pub struct Daemon {
@@ -257,6 +353,9 @@ pub struct Daemon {
     wav_cache: Mutex<Option<logbook_core::media::WavCache>>,
     /// Serializes do not disturb changes, which run outside the state lock.
     dnd: Mutex<()>,
+    /// Held from reading a `meta.json` to writing it, so nobody writes back
+    /// what somebody else changed meanwhile. Taken before `state`.
+    meta: Mutex<()>,
     /// Serializes history reads, so a slow one never lands after a newer
     /// one, and scans of the recordings the same way.
     history_scan: Mutex<()>,
@@ -285,8 +384,15 @@ fn send_line(s: &mut Stream, line: &str) -> bool {
         .is_ok()
 }
 
-fn broadcast(subs: &mut Vec<Stream>, line: &str) -> usize {
-    subs.retain_mut(|s| send_line(s, line));
+fn broadcast(subs: &mut Vec<Sub>, line: &str) -> usize {
+    subs.retain_mut(|s| {
+        let ok = send_line(&mut s.to, line);
+        if !ok {
+            // The thread that reads from it has it open too.
+            let _ = s.to.shutdown(std::net::Shutdown::Both);
+        }
+        ok
+    });
     subs.len()
 }
 
@@ -378,15 +484,18 @@ fn write_dictation_state(st: &State) {
     }
 }
 
-fn deliver_clipboard(d: &Shared, text: &str) -> Result<()> {
+/// Puts text on the clipboard. `private` asks clipboard histories not to keep
+/// it: what is dictated is on its way to an app, and Logbook has a history of
+/// its own that can be paused.
+fn deliver_clipboard(d: &Shared, text: &str, private: bool) -> Result<()> {
     #[cfg(target_os = "linux")]
     {
-        match d.clipboard.set(text.as_bytes().to_vec()) {
+        match d.clipboard.set(text.as_bytes().to_vec(), private) {
             Ok(()) => Ok(()),
             Err(e) => {
                 if paths::which("wl-copy").is_some() {
                     log!("native clipboard failed ({e}); falling back to wl-copy");
-                    return crate::cli::to_clipboard_tool(text.as_bytes());
+                    return crate::cli::to_clipboard_tool(text.as_bytes(), private);
                 }
                 Err(anyhow!("clipboard unavailable: {e}"))
             }
@@ -395,7 +504,7 @@ fn deliver_clipboard(d: &Shared, text: &str) -> Result<()> {
     #[cfg(not(target_os = "linux"))]
     {
         let _ = d;
-        crate::cli::to_clipboard_tool(text.as_bytes())
+        crate::cli::to_clipboard_tool(text.as_bytes(), private)
     }
 }
 
@@ -457,6 +566,7 @@ fn refresh(st: &mut State) {
         dictation: st.dictation,
         mic: st.mic.clone(),
         mic_known: st.mic_known,
+        mic_unwatched: !st.cfg.mic.watch,
         jobs: st.queue.jobs().to_vec(),
         brief_jobs: st.brief_queue.jobs().to_vec(),
         recordings,
@@ -465,10 +575,10 @@ fn refresh(st: &mut State) {
         default_sink: crate::micwatch::default_sink(),
         dnd_held: st.dnd_held,
         config_error: st.cfg_error.clone(),
-        problem: st.problem.clone(),
+        problem: st.problems.said(),
     };
     snap.lamp = model::lamp(&snap);
-    if st.meeting.is_none() {
+    if listening_to(st).is_none() {
         st.levels.clear();
     }
     if !st.snap.same_but_for_now(&snap) {
@@ -478,13 +588,22 @@ fn refresh(st: &mut State) {
     update_bar_line(st);
 }
 
+/// The file whose sound the bar's meter shows: the meeting's, else the
+/// dictation's.
+fn listening_to(st: &State) -> Option<String> {
+    match (&st.meeting, &st.dictate_run) {
+        (Some(m), _) => Some(m.info.chunk_path.clone()),
+        (None, Some(r)) => Some(r.wav_path.display().to_string()),
+        _ => None,
+    }
+}
+
 fn flush_inner(d: &Shared, sample_levels: bool) {
     let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
     let sampled = if sample_levels {
         let (chunk, want_levels) = {
             let st = d.lock();
-            let chunk = st.meeting.as_ref().map(|m| m.info.chunk_path.clone());
-            (chunk, !out.bars.is_empty())
+            (listening_to(&st), !out.bars.is_empty())
         };
         match (chunk, want_levels) {
             (Some(path), true) => {
@@ -505,11 +624,7 @@ fn flush_inner(d: &Shared, sample_levels: bool) {
     let (bar_send, snap_send) = {
         let mut st = d.lock();
         if let Some((path, lv)) = sampled {
-            if st
-                .meeting
-                .as_ref()
-                .is_some_and(|m| m.info.chunk_path == path)
-            {
+            if listening_to(&st).is_some_and(|p| p == path) {
                 st.levels = lv;
                 update_bar_line(&mut st);
             }
@@ -556,7 +671,7 @@ fn write_live(st: &State) {
     if let Some(pgid) = st.dictate_transcribing.as_ref().and_then(|t| t.stt_pgid) {
         other.push(pgid);
     }
-    let live = Live {
+    let mut live = Live {
         meeting: st.meeting.as_ref().map(|m| m.info.dir.clone()),
         meeting_pgid: st.meeting.as_ref().and_then(|m| m.pid),
         screen: st.screen.as_ref().map(|s| s.info.path.clone()),
@@ -576,7 +691,14 @@ fn write_live(st: &State) {
         other_pgids: other,
         saving: st.saving.iter().map(|s| s.info.path.clone()).collect(),
         dnd_held: st.dnd_held,
+        dnd_via: st.dnd_via,
+        began: BTreeMap::new(),
     };
+    live.began = live
+        .pgids()
+        .into_iter()
+        .filter_map(|p| Some((p, proc::started(p)?)))
+        .collect();
     let path = paths::live_file();
     if live == Live::default() {
         let _ = std::fs::remove_file(path);
@@ -607,18 +729,14 @@ fn update_pids(st: &mut State) {
 /// says it listens or types, and for a moment around that; held longer, it
 /// is an app on the mic. The ticker comes back when that moment is over.
 fn recompute_mic(st: &mut State) {
-    let Some(g) = &st.graph else {
+    // Not asked is as unknown as not answered.
+    let Some(g) = st.graph.as_ref().filter(|_| st.cfg.mic.watch) else {
         st.mic.clear();
         st.mic_known = false;
         st.vox_since = None;
         return;
     };
     st.mic_known = true;
-    if !st.cfg.mic.watch {
-        st.mic.clear();
-        st.vox_since = None;
-        return;
-    }
     let says = matches!(st.dictation, Dictation::Recording | Dictation::Transcribing);
     let users = |dictating: bool| {
         crate::micwatch::users(g, &st.our_pids, dictating, |b, a| st.cfg.ignored(b, a))
@@ -645,7 +763,7 @@ fn vox_due(st: &State) -> Option<Instant> {
 
 /// Whether a job's transcript was written after it was queued.
 fn made(j: &Job) -> bool {
-    library::written_since(&Path::new(&j.dir).join(library::TRANSCRIPT), j.queued_at)
+    library::transcribed_since(Path::new(&j.dir), j.queued_at)
 }
 
 /// Whether a job's brief was written after it was queued.
@@ -745,7 +863,14 @@ fn rescan_history(d: &Shared) {
                 None => History::default(),
             }
         } else {
-            dictation::load_history(&paths::dictation_history_file(), enabled, paused, limit)
+            let file = paths::dictation_history_file();
+            let days = cfg.dictate.retention_days;
+            if days > 0 {
+                if let Err(e) = dictation::prune(&file, now() - f64::from(days) * 86_400.0) {
+                    log!("cannot drop old dictations: {e}");
+                }
+            }
+            dictation::load_history(&file, enabled, paused, limit, days)
         };
         let mut st = d.lock();
         if st.history != history {
@@ -759,35 +884,27 @@ fn rescan_history(d: &Shared) {
 
 // ---------------------------------------------------------- do not disturb
 
-fn swaync(arg: &str) -> Option<bool> {
-    // swaync is a Linux notification center; elsewhere Logbook leaves the
-    // system's focus modes alone.
-    if !cfg!(target_os = "linux") {
-        return None;
-    }
-    let out = proc::output("swaync-client", &[arg, "-sw"], Duration::from_secs(3))?;
-    match out.trim() {
-        "true" => Some(true),
-        "false" => Some(false),
-        _ => None,
-    }
-}
-
 /// Holds do not disturb on while a recording that wants it runs, and gives
 /// it back after. Do not disturb that was already on is left alone.
 fn sync_dnd(d: &Shared) {
     let _g = d.dnd.lock().unwrap_or_else(|e| e.into_inner());
-    let (want, held) = {
+    let (want, held, via) = {
         let st = d.lock();
         let want = !st.closing
             && ((st.meeting.is_some() && st.cfg.meeting.dnd)
                 || (st.screen.is_some() && st.cfg.screen.dnd));
-        (want, st.dnd_held)
+        (want, st.dnd_held, st.dnd_via)
     };
     if want && !held {
-        if swaync("-D") == Some(false) && swaync("-dn") == Some(true) {
+        // On already is not Logbook's to turn off.
+        let Some((via, false)) = Dnd::find() else {
+            return;
+        };
+        if via.set(true) {
             let mut st = d.lock();
             st.dnd_held = true;
+            st.dnd_via = Some(via);
+            st.problems.clear(About::Dnd);
             st.dnd_tries = 0;
             write_live(&st);
             refresh(&mut st);
@@ -795,14 +912,19 @@ fn sync_dnd(d: &Shared) {
             flush(d);
         }
     } else if !want && held {
-        let off = swaync("-df") == Some(false);
+        let via = via.unwrap_or(Dnd::Swaync);
+        let off = via.set(false);
         let mut st = d.lock();
         st.dnd_tries += 1;
         if off || st.dnd_tries >= DND_TRIES {
             st.dnd_held = false;
+            st.dnd_via = None;
             if !off {
-                st.problem =
-                    Some("swaync does not answer, so do not disturb may still be on".into());
+                let e = format!(
+                    "{} does not answer, so do not disturb may still be on",
+                    via.name()
+                );
+                st.problems.set(About::Dnd, e);
             }
         } else {
             st.dnd_retry = Some(Instant::now() + DND_RETRY);
@@ -894,11 +1016,12 @@ fn start_meeting(d: &Shared) -> Result<String> {
                 chunk_started: Instant::now(),
                 rotating: false,
                 deaths: 0,
+                misses: 0,
                 retry_at: None,
                 trouble: false,
                 growth: Growth::new(&chunk),
             });
-            st.problem = None;
+            st.problems.clear(About::Meeting);
             (dir, t, source_label)
         });
         // A shutdown that began meanwhile waits for this and stops it.
@@ -927,6 +1050,14 @@ fn lookup_timetable_meta(
     tt_cfg: TimetableConfig,
     source_label: String,
 ) {
+    // Asked first: an answer can take seconds, and a title typed or a meeting
+    // stopped meanwhile must not be written over.
+    let event = tt_cfg
+        .enabled
+        .then(timetable::snapshot)
+        .flatten()
+        .and_then(|s| timetable::match_event(&s.events, started, tt_cfg.match_window_mins));
+    let _g = d.meta.lock().unwrap_or_else(|e| e.into_inner());
     let mut meta = library::read_meta(&dir).unwrap_or_default();
     if meta.started_at.is_none() {
         meta.started_at = Some(time::iso8601(started));
@@ -935,21 +1066,14 @@ fn lookup_timetable_meta(
         meta.source = Some(source_label);
     }
     let mut summary = None;
-    if tt_cfg.enabled {
-        if let Some(snap) = timetable::snapshot() {
-            if let Some(ev) =
-                timetable::match_event(&snap.events, started, tt_cfg.match_window_mins)
-            {
-                let cal = timetable::to_calendar_meta(&ev);
-                if meta.title.as_deref().is_none_or(|s| s.trim().is_empty())
-                    && !ev.title.trim().is_empty()
-                {
-                    meta.title = Some(ev.title.trim().to_string());
-                }
-                summary = Some(timetable::summary_line(&ev));
-                meta.calendar = Some(cal);
-            }
+    if let Some(ev) = event {
+        let cal = timetable::to_calendar_meta(&ev);
+        if meta.title.as_deref().is_none_or(|s| s.trim().is_empty()) && !ev.title.trim().is_empty()
+        {
+            meta.title = Some(ev.title.trim().to_string());
         }
+        summary = Some(timetable::summary_line(&ev));
+        meta.calendar = Some(cal);
     }
     if let Err(e) = library::write_meta(&dir, &meta) {
         log!("cannot write meta.json for {}: {e}", dir.display());
@@ -1006,19 +1130,21 @@ fn rotate(d: &Shared, st: &mut State) {
                         let pid = std::mem::replace(&mut m.pid, rec.pid());
                         old = m.rec.replace(rec).map(|r| (r, pid));
                         st.retiring.extend(old.iter().filter_map(|(_, pid)| *pid));
+                        m.misses = 0;
                         m.info.chunk = n;
                         m.info.chunk_path = path.display().to_string();
                         m.chunk_started = Instant::now();
                     }
                     Err(e) => {
-                        st.problem = Some(format!("{e:#}"));
+                        st.problems.set(About::Meeting, format!("{e:#}"));
                         m.trouble = true;
                         // The recorder it was to replace may be fine: then
-                        // this is tried again, and counts for nothing.
+                        // this is tried again, and ends no meeting.
+                        m.misses += 1;
                         if m.rec.is_none() {
                             m.deaths += 1;
                         }
-                        m.retry_at = Some(Instant::now() + wait_after(m.deaths));
+                        m.retry_at = Some(Instant::now() + wait_after(m.deaths.max(m.misses)));
                     }
                 }
             }
@@ -1093,9 +1219,12 @@ fn end_meeting(d: &Shared) -> Option<Stopped> {
         rec.stop();
     }
     let p = Path::new(&dir);
-    let mut meta = library::read_meta(p).unwrap_or_default();
-    meta.ended_at = Some(time::iso8601(now()));
-    let _ = library::write_meta(p, &meta);
+    {
+        let _g = d.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = library::read_meta(p).unwrap_or_default();
+        meta.ended_at = Some(time::iso8601(now()));
+        let _ = library::write_meta(p, &meta);
+    }
     let (chunks, length) = library::meeting(p)
         .map(|r| (r.chunks, r.length))
         .unwrap_or((0, 0.0));
@@ -1131,8 +1260,8 @@ fn stop_meeting(d: &Shared, why: Option<String>) -> Option<String> {
         if st.meeting.as_ref()?.info.stopping {
             return Some("the meeting is already stopping".into());
         }
-        if why.is_some() {
-            st.problem = why.clone();
+        if let Some(why) = &why {
+            st.problems.set(About::Meeting, why.clone());
         }
     }
     let s = end_meeting(d)?;
@@ -1339,9 +1468,12 @@ fn set_title(d: &Shared, dir: Option<String>, title: String) -> Result<String> {
         return Err(anyhow!("title cannot be empty"));
     }
     let path = target_meeting_dir(d, dir)?;
-    let mut meta = library::read_meta(&path).unwrap_or_default();
-    meta.title = Some(clean.clone());
-    library::write_meta(&path, &meta)?;
+    {
+        let _g = d.meta.lock().unwrap_or_else(|e| e.into_inner());
+        let mut meta = library::read_meta(&path).unwrap_or_default();
+        meta.title = Some(clean.clone());
+        library::write_meta(&path, &meta)?;
+    }
     let is_live = {
         let mut st = d.lock();
         if let Some(m) = st
@@ -1426,7 +1558,7 @@ fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
             rec: Some(rec),
             backend_name: backend.name(),
         });
-        st.problem = None;
+        st.problems.clear(About::Screen);
         update_pids(&mut st);
         write_live(&st);
         refresh(&mut st);
@@ -1476,9 +1608,18 @@ fn end_screen(d: &Shared, grace: Duration) -> Option<Result<(Screen, &'static st
     ended.map(Ok)
 }
 
+/// The length of a capture that can be played. A recorder that failed can
+/// leave a file with nothing in it, or one it never finished. A fragmented
+/// MP4 says 0 seconds in its header, so one with that and a lot in it plays.
+fn plays(path: &Path) -> Option<f64> {
+    let full = || std::fs::metadata(path).is_ok_and(|m| m.len() > 64 * 1024);
+    media::read_mp4(path).filter(|len| *len > 0.0 || full())
+}
+
 /// Stops the screen recorder, then runs the loudness pass (if ffmpeg is
 /// installed) with the lamp amber. The next capture can start meanwhile.
-fn stop_screen(d: &Shared) -> Option<String> {
+/// `died` is a recorder that ended by itself.
+fn stop_screen(d: &Shared, died: bool) -> Option<String> {
     let (info, backend_name) = match end_screen(d, Duration::from_secs(10))? {
         Ok(i) => i,
         Err(said) => return Some(said),
@@ -1487,44 +1628,54 @@ fn stop_screen(d: &Shared) -> Option<String> {
     let d2 = d.clone();
     std::thread::spawn(move || {
         let path = Path::new(&info.path);
-        let there = path.exists();
+        let failed = if plays(path).is_some() {
+            None
+        } else if path.exists() {
+            Some(format!(
+                "{backend_name} left a file that does not play \u{b7} {}",
+                paths::tilde(path)
+            ))
+        } else {
+            Some(format!("{backend_name} wrote no file"))
+        };
         let loudnorm = d2.lock().cfg.screen.loudnorm;
-        if loudnorm && there {
+        if loudnorm && failed.is_none() {
             if paths::which("ffmpeg").is_none() {
                 log!(
                     "ffmpeg not found; skipping loudness pass for {}",
                     path.display()
                 );
             } else if let Err(e) = normalize(&d2, path) {
-                d2.lock().problem = Some(format!("loudness pass: {e:#}"));
+                d2.lock()
+                    .problems
+                    .set(About::Screen, format!("loudness pass: {e:#}"));
             }
         }
         {
             let mut st = d2.lock();
             st.saving.retain(|s| s.info.path != info.path);
-            if !there {
-                st.problem = Some(format!("{backend_name} wrote no file"));
+            if let Some(e) = &failed {
+                st.problems.set(About::Screen, e.clone());
+            } else if died {
+                let e = format!("{backend_name} stopped by itself; the capture ends there");
+                st.problems.set(About::Screen, e);
             }
             write_live(&st);
             refresh(&mut st);
             drop(st);
             flush(&d2);
         }
-        if there {
-            let len = logbook_core::media::read_mp4(path)
-                .map(time::length)
-                .unwrap_or_default();
-            notify(
-                "Screen recording saved",
-                &format!("{len} \u{b7} {}", paths::tilde(path)),
-                "video-x-generic",
-            );
-        } else {
-            notify(
-                "Screen recording failed",
-                &format!("{backend_name} wrote no file"),
-                "dialog-error",
-            );
+        match failed {
+            Some(e) => notify("Screen recording failed", &e, "dialog-error"),
+            None => {
+                let len = plays(path).map(time::length).unwrap_or_default();
+                let body = format!("{len} \u{b7} {}", paths::tilde(path));
+                if died {
+                    notify("Screen recording ended early", &body, "dialog-warning");
+                } else {
+                    notify("Screen recording saved", &body, "video-x-generic");
+                }
+            }
         }
         rescan(&d2);
     });
@@ -1607,7 +1758,7 @@ fn dictate_wav_path(run_id: u64) -> PathBuf {
 }
 
 fn paste_text_for_app(d: &Shared, cfg: &Config, text: &str, app: Option<&str>) -> Result<()> {
-    deliver_clipboard(d, text)?;
+    deliver_clipboard(d, text, true)?;
     #[cfg(target_os = "linux")]
     {
         let terminal =
@@ -1684,7 +1835,7 @@ fn dictate_start(d: &Shared) -> Result<String> {
             });
             st.native_dictation = Some(Dictation::Recording);
             sync_dictation(&mut st);
-            st.problem = None;
+            st.problems.clear(About::Dictation);
             update_pids(&mut st);
             write_live(&st);
             write_dictation_state(&st);
@@ -1702,7 +1853,7 @@ fn dictate_start(d: &Shared) -> Result<String> {
             st.native_dictation = None;
             sync_dictation(&mut st);
             let msg = format!("dictation did not start: {e:#}");
-            st.problem = Some(msg.clone());
+            st.problems.set(About::Dictation, msg.clone());
             update_pids(&mut st);
             write_live(&st);
             write_dictation_state(&st);
@@ -1980,7 +2131,7 @@ fn dictate_stop_for(d: &Shared, expected_run_id: Option<u64>) -> Result<String> 
                     let delivered = if delivery == "paste" {
                         paste_text_for_app(&d_work, &cfg, &text, app.as_deref())
                     } else {
-                        deliver_clipboard(&d_work, &text)
+                        deliver_clipboard(&d_work, &text, true)
                     };
                     match delivered {
                         Ok(()) => (text, "delivered".to_string(), None),
@@ -2018,7 +2169,8 @@ fn dictate_stop_for(d: &Shared, expected_run_id: Option<u64>) -> Result<String> 
             let mut st = d_work.lock();
             if let Some(err) = error {
                 if outcome == "transcription_failed" || outcome == "output_failed" {
-                    st.problem = Some(format!("dictation: {err}"));
+                    st.problems
+                        .set(About::Dictation, format!("dictation: {err}"));
                 }
             }
             if st
@@ -2194,7 +2346,7 @@ fn dictate_copy(d: &Shared, id: &str) -> Result<String> {
     if entry.text.is_empty() {
         return Err(anyhow!("dictation `{id}` has no text"));
     }
-    deliver_clipboard(d, &entry.text)?;
+    deliver_clipboard(d, &entry.text, false)?;
     Ok("copied dictation".into())
 }
 
@@ -2818,6 +2970,7 @@ fn config_changed(d: &Shared) {
     let old_backend = st.stt_backend.clone();
     let new_backend = crate::stt::resolve_backend(&cfg).kind().map(String::from);
     let history_changed = st.cfg.dictate.history != cfg.dictate.history;
+    let kept_changed = st.cfg.dictate.retention_days != cfg.dictate.retention_days;
     if history_changed {
         st.dictate_history_enabled = cfg.dictate.history;
         st.dictate_history_paused = false;
@@ -2835,7 +2988,7 @@ fn config_changed(d: &Shared) {
     if lists {
         rescan(d);
     }
-    if old_backend != new_backend || history_changed {
+    if old_backend != new_backend || history_changed || kept_changed {
         rescan_history(d);
     }
 }
@@ -2854,7 +3007,7 @@ enum Next {
 /// Looks at the meeting's recorder: the next chunk, one that died, one that
 /// records nothing.
 fn look_at_meeting(st: &mut State) -> Next {
-    let chunk = Duration::from_secs(st.cfg.meeting.chunk.max(10));
+    let chunk = Duration::from_secs(st.cfg.chunk_secs());
     let Some(m) = st.meeting.as_mut() else {
         return Next::Nothing;
     };
@@ -2872,7 +3025,7 @@ fn look_at_meeting(st: &mut State) -> Next {
                 // The retry took.
                 m.deaths = 0;
                 m.trouble = false;
-                st.problem = None;
+                st.problems.clear(About::Meeting);
             }
             let size = std::fs::metadata(&m.info.chunk_path)
                 .map(|f| f.len())
@@ -2880,7 +3033,7 @@ fn look_at_meeting(st: &mut State) -> Next {
             if m.growth.went_silent(&m.info.chunk_path, size, now) {
                 let e = format!("{} is running but records nothing", rec.name());
                 m.trouble = true;
-                st.problem = Some(e.clone());
+                st.problems.set(About::Meeting, e.clone());
                 return Next::Say(e);
             }
             let due = m.retry_at.unwrap_or(m.chunk_started + chunk);
@@ -2898,7 +3051,8 @@ fn look_at_meeting(st: &mut State) -> Next {
         m.retry_at = Some(now + wait_after(m.deaths));
         if quick {
             m.trouble = true;
-            st.problem = Some(format!("{name} keeps exiting ({status}); trying again"));
+            let e = format!("{name} keeps exiting ({status}); trying again");
+            st.problems.set(About::Meeting, e);
         }
         if m.deaths as usize > RETRIES.len() {
             return Next::Fail(format!("{name} keeps exiting ({status})"));
@@ -2908,8 +3062,9 @@ fn look_at_meeting(st: &mut State) -> Next {
     } else if m.deaths as usize > RETRIES.len() {
         // The last tries could not even start one.
         return Next::Fail(
-            st.problem
-                .clone()
+            st.problems
+                .get(About::Meeting)
+                .cloned()
                 .unwrap_or_else(|| "the recorder keeps failing".into()),
         );
     }
@@ -2983,7 +3138,7 @@ fn ticker(d: Shared) {
                 st.native_dictation = None;
                 sync_dictation(&mut st);
                 let msg = format!("dictation recorder exited early ({status})");
-                st.problem = Some(msg.clone());
+                st.problems.set(About::Dictation, msg.clone());
                 update_pids(&mut st);
                 write_live(&st);
                 write_dictation_state(&st);
@@ -3000,10 +3155,10 @@ fn ticker(d: Shared) {
         let check_job = st.queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
         let start_brief = st.brief_queue.waits_until().is_some_and(|t| now() >= t);
         let check_brief = st.brief_queue.running().is_some() && yard_at.elapsed() >= YARD_EVERY;
-        let has_meeting = st.meeting.is_some();
+        let metered = listening_to(&st).is_some();
         refresh(&mut st);
         drop(st);
-        if has_meeting {
+        if metered {
             flush_levels(&d);
         } else {
             flush(&d);
@@ -3016,7 +3171,7 @@ fn ticker(d: Shared) {
             stop_meeting(&d, Some(e));
         }
         if screen_died {
-            stop_screen(&d);
+            stop_screen(&d, true);
         }
         if let Some((wav, msg)) = dictate_died {
             if let Some(p) = wav {
@@ -3142,11 +3297,11 @@ fn reply_of(r: Result<String>) -> Reply {
 
 /// Replies to a start. One that failed also shows in the drawer and as a
 /// notification: a key bind has no terminal to say it in.
-fn reply_of_start(d: &Shared, r: Result<String>) -> Reply {
+fn reply_of_start(d: &Shared, about: About, r: Result<String>) -> Reply {
     if let Err(e) = &r {
         let e = format!("{e:#}");
         let mut st = d.lock();
-        st.problem = Some(e.clone());
+        st.problems.set(about, e.clone());
         refresh(&mut st);
         drop(st);
         flush(d);
@@ -3163,7 +3318,7 @@ fn stop(d: &Shared, what: Option<What>) -> Reply {
         }
     }
     if matches!(what, None | Some(What::Screen)) {
-        if let Some(m) = stop_screen(d) {
+        if let Some(m) = stop_screen(d, false) {
             said.push(m);
         }
     }
@@ -3179,8 +3334,12 @@ fn stop(d: &Shared, what: Option<What>) -> Reply {
 }
 
 fn handle(d: Shared, listener: &Listener, stream: Stream) {
-    let Ok(read_half) = stream.try_clone() else {
-        return;
+    let read_half = match stream.try_clone() {
+        Ok(s) => s,
+        Err(e) => {
+            log!("cannot take a request: {e}");
+            return;
+        }
     };
     let mut writer = stream;
     let mut reader = BufReader::new(read_half);
@@ -3189,7 +3348,8 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
         return;
     }
     let _ = writer.set_read_timeout(None);
-    for line in reader.lines() {
+    let mut lines = reader.lines();
+    while let Some(line) = lines.next() {
         let Ok(line) = line else { return };
         if line.trim().is_empty() {
             continue;
@@ -3224,7 +3384,7 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
             Request::Subscribe { kind } => {
                 let _ = writer.set_write_timeout(Some(Duration::from_secs(2)));
                 let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
-                match kind {
+                let ok = match kind {
                     SubKind::Board => {
                         let (snap, pending) = {
                             let mut st = d.lock();
@@ -3240,9 +3400,7 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                         if let Some(p) = pending {
                             ok &= send_line(&mut writer, &event_line(&p));
                         }
-                        if ok {
-                            out.boards.push(writer);
-                        }
+                        ok
                     }
                     SubKind::Bar => {
                         let line = {
@@ -3250,11 +3408,20 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                             out.bar_seq = st.bar_seq;
                             st.bar_line.clone()
                         };
-                        if line.is_empty() || send_line(&mut writer, &line) {
-                            out.bars.push(writer);
-                        }
+                        line.is_empty() || send_line(&mut writer, &line)
                     }
+                };
+                if !ok {
+                    return;
                 }
+                let id = out.add(kind, writer);
+                drop(out);
+                // Nothing more is asked here. This ends when the client goes,
+                // which is the only way to hear of it while the lamp does not
+                // change and nothing is sent.
+                while let Some(Ok(_)) = lines.next() {}
+                let mut out = d.outbox.lock().unwrap_or_else(|e| e.into_inner());
+                out.drop_sub(id);
                 return;
             }
             Request::Toggle { .. } | Request::Show { .. } | Request::PromptMark { .. }
@@ -3281,11 +3448,21 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
             Request::BoardVisible { visible } => {
                 let mut st = d.lock();
                 st.visible = visible;
+                if !visible {
+                    // The drawer has said them. What still goes on is said
+                    // on: a meeting's recorder in trouble.
+                    let going_on = st.meeting.as_ref().is_some_and(|m| m.trouble);
+                    st.problems
+                        .0
+                        .retain(|about, _| *about == About::Meeting && going_on);
+                    refresh(&mut st);
+                }
                 let need_history = should_rescan_history(
                     d.history_watched.load(Ordering::Acquire),
                     st.history.known,
                 );
                 drop(st);
+                flush(&d);
                 if visible {
                     rescan(&d);
                     if need_history {
@@ -3295,11 +3472,11 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 Reply::ok()
             }
             Request::Start { what, geometry } => {
-                let r = match what {
-                    What::Meeting => start_meeting(&d),
-                    What::Screen => start_screen(&d, geometry),
+                let (about, r) = match what {
+                    What::Meeting => (About::Meeting, start_meeting(&d)),
+                    What::Screen => (About::Screen, start_screen(&d, geometry)),
                 };
-                reply_of_start(&d, r)
+                reply_of_start(&d, about, r)
             }
             Request::Stop { what } => stop(&d, what),
             Request::Mark { note, kind, at } => reply_of(mark(&d, note, kind, at)),
@@ -3379,7 +3556,7 @@ fn handle(d: Shared, listener: &Listener, stream: Stream) {
                 if text.len() > MAX_COPY_BYTES {
                     Reply::err("text is too large to copy")
                 } else {
-                    reply_of(deliver_clipboard(&d, &text).map(|()| "copied".into()))
+                    reply_of(deliver_clipboard(&d, &text, false).map(|()| "copied".into()))
                 }
             }
             Request::DictateStart => reply_of(dictate_start(&d)),
@@ -3441,18 +3618,10 @@ fn recover(d: &Shared) {
         return;
     };
     log!("cleaning up after a daemon that did not stop cleanly");
-    for pgid in [
-        live.meeting_pgid,
-        live.screen_pgid,
-        live.dictate_pgid,
-        live.transcribe_pgid,
-        live.brief_pgid,
-    ]
-    .into_iter()
-    .flatten()
-    .chain(live.other_pgids)
-    {
-        proc::end_group(pgid);
+    for pgid in live.pgids() {
+        if live.ours(pgid) {
+            proc::end_group(pgid);
+        }
     }
     if let Some(wav) = &live.dictate_wav {
         let _ = std::fs::remove_file(wav);
@@ -3461,7 +3630,22 @@ fn recover(d: &Shared) {
         let _ = std::fs::remove_file(normalized(Path::new(path)));
     }
     if live.dnd_held {
-        swaync("-df");
+        live.dnd_via.unwrap_or(Dnd::Swaync).set(false);
+    }
+    // Whoever was recording may think it still does.
+    let mut lost = vec![];
+    if let Some(dir) = &live.meeting {
+        let e = "Logbook stopped unexpectedly, and the meeting's recording with it";
+        lost.push((About::Meeting, "Meeting recording ended", e, dir.clone()));
+    }
+    if let Some(path) = &live.screen {
+        let e = "Logbook stopped unexpectedly, and the screen capture with it";
+        lost.push((About::Screen, "Screen recording ended", e, path.clone()));
+    }
+    for (about, title, e, path) in lost {
+        d.lock().problems.set(about, e);
+        let body = format!("{e} \u{b7} {}", paths::tilde(Path::new(&path)));
+        std::thread::spawn(move || notify(title, &body, "dialog-error"));
     }
     if let Some(dir) = live.meeting {
         let transcribe = d.lock().cfg.meeting.transcribe;
@@ -3532,8 +3716,12 @@ fn wind_down(d: &Shared, sig: i32) {
     }
     {
         let _g = d.dnd.lock().unwrap_or_else(|e| e.into_inner());
-        if d.lock().dnd_held {
-            swaync("-df");
+        let (held, via) = {
+            let st = d.lock();
+            (st.dnd_held, st.dnd_via)
+        };
+        if held {
+            via.unwrap_or(Dnd::Swaync).set(false);
         }
     }
     {
@@ -3643,9 +3831,10 @@ pub fn run() -> Result<i32> {
             recordings: vec![],
             history: History::default(),
             dnd_held: false,
+            dnd_via: None,
             dnd_retry: None,
             dnd_tries: 0,
-            problem: None,
+            problems: Problems::default(),
             snap: Snapshot::default(),
             levels: vec![],
             bar_line: String::new(),
@@ -3661,6 +3850,7 @@ pub fn run() -> Result<i32> {
         outbox: Mutex::new(Outbox::default()),
         wav_cache: Mutex::new(None),
         dnd: Mutex::new(()),
+        meta: Mutex::new(()),
         history_scan: Mutex::new(()),
         library_scan: Mutex::new(library::ScanCache::default()),
         history_watched: AtomicBool::new(false),

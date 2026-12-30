@@ -25,6 +25,9 @@ use wayland_protocols_wlr::data_control::v1::client::{
 };
 
 const MIME_TYPES: &[&str] = &["text/plain;charset=utf-8", "text/plain", "UTF8_STRING"];
+/// What password managers offer beside a secret. Clipboard histories
+/// (Concourse, Klipper, cliphist) read it and keep nothing.
+const HINT_MIME: &str = "x-kde-passwordManagerHint";
 const SEND_TIMEOUT: Duration = Duration::from_secs(2);
 const SET_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -62,9 +65,31 @@ impl Drop for EventFd {
     }
 }
 
+/// What the selection holds.
+struct Payload {
+    bytes: Vec<u8>,
+    /// Not for a clipboard history to keep.
+    private: bool,
+}
+
+impl Payload {
+    fn mimes(&self) -> impl Iterator<Item = &'static str> {
+        let hint = self.private.then_some(HINT_MIME);
+        MIME_TYPES.iter().copied().chain(hint)
+    }
+
+    fn of(&self, mime: &str) -> &[u8] {
+        if mime == HINT_MIME {
+            b"secret"
+        } else {
+            &self.bytes
+        }
+    }
+}
+
 enum Cmd {
     Set {
-        bytes: Vec<u8>,
+        payload: Arc<Payload>,
         reply: Sender<Result<()>>,
     },
 }
@@ -107,13 +132,19 @@ impl Clipboard {
         }
     }
 
-    pub fn set(&self, bytes: Vec<u8>) -> Result<()> {
+    /// Puts text on the clipboard. `private` asks clipboard histories not to
+    /// keep it.
+    pub fn set(&self, bytes: Vec<u8>, private: bool) -> Result<()> {
         let (Some(tx), Some(wake)) = (&self.tx, &self.wake) else {
             return Err(anyhow!("clipboard thread is unavailable"));
         };
         let (rtx, rrx) = mpsc::channel();
-        tx.send(Cmd::Set { bytes, reply: rtx })
-            .map_err(|_| anyhow!("clipboard thread stopped"))?;
+        let payload = Arc::new(Payload { bytes, private });
+        tx.send(Cmd::Set {
+            payload,
+            reply: rtx,
+        })
+        .map_err(|_| anyhow!("clipboard thread stopped"))?;
         wake.signal();
         rrx.recv_timeout(SET_TIMEOUT)
             .map_err(|_| anyhow!("clipboard timed out"))?
@@ -205,24 +236,23 @@ impl ClipState {
         }
     }
 
-    fn set_selection(&mut self, bytes: Vec<u8>, qh: &QueueHandle<Self>) -> Result<()> {
+    fn set_selection(&mut self, data: Arc<Payload>, qh: &QueueHandle<Self>) -> Result<()> {
         let Some(dev) = &self.device else {
             return Err(anyhow!("no Wayland data-control device"));
         };
-        let data = Arc::new(bytes);
         let new_src = match dev {
             DeviceHandle::Ext { mgr, dev } => {
-                let src = mgr.create_data_source(qh, data);
-                for mime in MIME_TYPES {
-                    src.offer((*mime).to_string());
+                let src = mgr.create_data_source(qh, Arc::clone(&data));
+                for mime in data.mimes() {
+                    src.offer(mime.to_string());
                 }
                 dev.set_selection(Some(&src));
                 SourceHandle::Ext(src)
             }
             DeviceHandle::Wlr { mgr, dev } => {
-                let src = mgr.create_data_source(qh, data);
-                for mime in MIME_TYPES {
-                    src.offer((*mime).to_string());
+                let src = mgr.create_data_source(qh, Arc::clone(&data));
+                for mime in data.mimes() {
+                    src.offer(mime.to_string());
                 }
                 dev.set_selection(Some(&src));
                 SourceHandle::Wlr(src)
@@ -334,19 +364,19 @@ impl Dispatch<ExtDataControlOfferV1, ()> for ClipState {
     }
 }
 
-impl Dispatch<ExtDataControlSourceV1, Arc<Vec<u8>>> for ClipState {
+impl Dispatch<ExtDataControlSourceV1, Arc<Payload>> for ClipState {
     fn event(
         state: &mut Self,
         proxy: &ExtDataControlSourceV1,
         event: ext_data_control_source_v1::Event,
-        data: &Arc<Vec<u8>>,
+        data: &Arc<Payload>,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            ext_data_control_source_v1::Event::Send { fd, .. } => {
+            ext_data_control_source_v1::Event::Send { fd, mime_type } => {
                 let payload = Arc::clone(data);
-                std::thread::spawn(move || write_selection(fd, payload));
+                std::thread::spawn(move || write_selection(fd, payload.of(&mime_type)));
             }
             ext_data_control_source_v1::Event::Cancelled => {
                 if matches!(&state.active_source, Some(SourceHandle::Ext(s)) if s.id() == proxy.id())
@@ -410,19 +440,19 @@ impl Dispatch<ZwlrDataControlOfferV1, ()> for ClipState {
     }
 }
 
-impl Dispatch<ZwlrDataControlSourceV1, Arc<Vec<u8>>> for ClipState {
+impl Dispatch<ZwlrDataControlSourceV1, Arc<Payload>> for ClipState {
     fn event(
         state: &mut Self,
         proxy: &ZwlrDataControlSourceV1,
         event: zwlr_data_control_source_v1::Event,
-        data: &Arc<Vec<u8>>,
+        data: &Arc<Payload>,
         _conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         match event {
-            zwlr_data_control_source_v1::Event::Send { fd, .. } => {
+            zwlr_data_control_source_v1::Event::Send { fd, mime_type } => {
                 let payload = Arc::clone(data);
-                std::thread::spawn(move || write_selection(fd, payload));
+                std::thread::spawn(move || write_selection(fd, payload.of(&mime_type)));
             }
             zwlr_data_control_source_v1::Event::Cancelled => {
                 if matches!(&state.active_source, Some(SourceHandle::Wlr(s)) if s.id() == proxy.id())
@@ -438,7 +468,7 @@ impl Dispatch<ZwlrDataControlSourceV1, Arc<Vec<u8>>> for ClipState {
 
 /// Writes selection bytes to the compositor-provided pipe fd with a deadline,
 /// ignoring EPIPE/ECONNRESET when a client closes early.
-fn write_selection(fd: OwnedFd, bytes: Arc<Vec<u8>>) {
+fn write_selection(fd: OwnedFd, bytes: &[u8]) {
     let raw = fd.as_raw_fd();
     unsafe {
         let flags = libc::fcntl(raw, libc::F_GETFL);
@@ -524,7 +554,7 @@ fn connect() -> Result<ActiveConn> {
     Ok(ActiveConn { event_queue, state })
 }
 
-fn apply_set(active: &mut Option<ActiveConn>, bytes: Vec<u8>) -> Result<()> {
+fn apply_set(active: &mut Option<ActiveConn>, payload: Arc<Payload>) -> Result<()> {
     for attempt in 0..2 {
         if active.is_none() {
             *active = Some(connect()?);
@@ -533,12 +563,15 @@ fn apply_set(active: &mut Option<ActiveConn>, bytes: Vec<u8>) -> Result<()> {
             continue;
         };
         let qh = conn.event_queue.handle();
-        let res = conn.state.set_selection(bytes.clone(), &qh).and_then(|()| {
-            conn.event_queue
-                .roundtrip(&mut conn.state)
-                .map(|_| ())
-                .map_err(|e| anyhow!("Wayland clipboard roundtrip failed: {e}"))
-        });
+        let res = conn
+            .state
+            .set_selection(Arc::clone(&payload), &qh)
+            .and_then(|()| {
+                conn.event_queue
+                    .roundtrip(&mut conn.state)
+                    .map(|_| ())
+                    .map_err(|e| anyhow!("Wayland clipboard roundtrip failed: {e}"))
+            });
         match res {
             Ok(()) if !conn.state.finished => return Ok(()),
             Ok(()) => {
@@ -563,8 +596,8 @@ fn worker(rx: Receiver<Cmd>, wake: Arc<EventFd>) {
     loop {
         while let Ok(cmd) = rx.try_recv() {
             match cmd {
-                Cmd::Set { bytes, reply } => {
-                    let res = apply_set(&mut active, bytes);
+                Cmd::Set { payload, reply } => {
+                    let res = apply_set(&mut active, payload);
                     let _ = reply.send(res);
                 }
             }

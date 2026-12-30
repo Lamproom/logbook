@@ -19,6 +19,7 @@ mod cli;
 #[cfg(target_os = "linux")]
 mod clipboard;
 mod daemon;
+mod dnd;
 #[cfg(target_os = "macos")]
 mod macmic;
 mod micwatch;

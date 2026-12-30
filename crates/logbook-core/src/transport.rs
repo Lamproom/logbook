@@ -206,6 +206,14 @@ fn lock(path: &Path) -> std::io::Result<std::fs::File> {
         .open(path)
 }
 
+/// Whether no daemon holds the lock now.
+pub fn lock_is_free() -> bool {
+    lock(&crate::paths::lock_path()).is_ok_and(|f| {
+        drop(f);
+        true
+    })
+}
+
 /// Whether taking the lock failed because another process holds it.
 fn held(e: &std::io::Error) -> bool {
     // ERROR_SHARING_VIOLATION on Windows.

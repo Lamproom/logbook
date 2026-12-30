@@ -18,6 +18,9 @@ pub enum Lamp {
     Transcribing,
     /// Another app has the mic open.
     Mic,
+    /// Nobody can say who has the mic: PipeWire does not answer, or the
+    /// config turned the watch off. Never shown as a closed mic.
+    Unknown,
     /// Nothing listens.
     #[default]
     Off,
@@ -31,6 +34,7 @@ impl Lamp {
             Lamp::Processing => "processing",
             Lamp::Transcribing => "transcribing",
             Lamp::Mic => "mic",
+            Lamp::Unknown => "unknown",
             Lamp::Off => "off",
         }
     }
@@ -325,6 +329,9 @@ pub struct Snapshot {
     pub mic: Vec<MicUser>,
     /// PipeWire answered; without it the mic list is unknown.
     pub mic_known: bool,
+    /// `mic.watch = false`: the mic list is unknown because nobody asks.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub mic_unwatched: bool,
     pub jobs: Vec<Job>,
     /// Post-transcribe brief jobs, tracked independently from transcripts.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -398,6 +405,8 @@ pub fn lamp(s: &Snapshot) -> Lamp {
         Lamp::Transcribing
     } else if s.others().next().is_some() {
         Lamp::Mic
+    } else if !s.mic_known {
+        Lamp::Unknown
     } else {
         Lamp::Off
     }
@@ -410,6 +419,9 @@ mod tests {
     #[test]
     fn lamp_order() {
         let mut s = Snapshot::default();
+        // Nobody has answered: that is not a closed mic.
+        assert_eq!(lamp(&s), Lamp::Unknown);
+        s.mic_known = true;
         assert_eq!(lamp(&s), Lamp::Off);
         s.mic.push(MicUser {
             name: "chrome".into(),
@@ -489,7 +501,10 @@ mod tests {
 
     #[test]
     fn our_own_streams_do_not_light_the_mic_lamp() {
-        let mut s = Snapshot::default();
+        let mut s = Snapshot {
+            mic_known: true,
+            ..Default::default()
+        };
         s.mic.push(MicUser {
             name: "pw-record".into(),
             ours: true,
@@ -505,7 +520,10 @@ mod tests {
 
     #[test]
     fn failed_jobs_do_not_keep_the_lamp_amber() {
-        let mut s = Snapshot::default();
+        let mut s = Snapshot {
+            mic_known: true,
+            ..Default::default()
+        };
         s.jobs.push(Job {
             state: JobState::Failed,
             ..Default::default()

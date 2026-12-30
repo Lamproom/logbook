@@ -26,8 +26,21 @@ pub fn escape(s: &str) -> String {
     out
 }
 
+/// `s` as one word for a POSIX shell, on one line: nothing in it runs or
+/// expands when the command it is part of is pasted.
+pub fn shell_word(s: &str) -> String {
+    let flat = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    format!("'{}'", flat.replace('\'', "'\\''"))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn shell_words_do_not_expand() {
+        assert_eq!(super::shell_word("a $(b) `c` \"d\""), "'a $(b) `c` \"d\"'");
+        assert_eq!(super::shell_word("it's\nhere"), "'it'\\''s here'");
+    }
+
     #[test]
     fn clips() {
         assert_eq!(super::clip("chrome", 6), "chrome");

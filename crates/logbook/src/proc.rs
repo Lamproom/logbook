@@ -201,11 +201,42 @@ impl Owned {
             if let Some(s) = self.try_wait() {
                 return Some(s);
             }
-            if Instant::now() >= until {
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
                 return None;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            self.wait_exit(left);
         }
+    }
+
+    /// Sleeps until the child exits or `most` is over. The caller looks
+    /// again either way.
+    #[cfg(target_os = "linux")]
+    fn wait_exit(&self, most: Duration) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        // SAFETY: the child is not reaped yet, so its pid is still its own.
+        let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, self.pid(), 0) } as i32;
+        if fd < 0 {
+            return std::thread::sleep(most.min(Duration::from_millis(50)));
+        }
+        // SAFETY: a descriptor the kernel just gave us.
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        let mut p = libc::pollfd {
+            fd: fd.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // Rounded up, so the last wait is not a run of empty ones.
+        let ms = most.as_millis().saturating_add(1).min(i32::MAX as u128) as i32;
+        // SAFETY: one pollfd that outlives the call.
+        unsafe {
+            libc::poll(&mut p, 1, ms);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn wait_exit(&self, most: Duration) {
+        std::thread::sleep(most.min(Duration::from_millis(50)));
     }
 
     /// Asks the group to end with `sig`, waits up to `grace`, then kills
@@ -305,6 +336,24 @@ fn spawn_in(mut cmd: Command, _death: Sig, low: bool) -> Result<Owned> {
 #[cfg(unix)]
 pub fn group_alive(pgid: i32) -> bool {
     pgid > 1 && unsafe { libc::kill(-pgid, 0) } == 0
+}
+
+/// When process `pid` started, in clock ticks since boot: with the pid it
+/// names one process, and a pid alone does not.
+#[cfg(target_os = "linux")]
+pub fn started(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The name is in parentheses and may hold anything, more of them included.
+    stat[stat.rfind(')')? + 1..]
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+pub fn started(_pid: i32) -> Option<u64> {
+    None
 }
 
 /// A job dies with the daemon that held it, so nothing is ever left over.

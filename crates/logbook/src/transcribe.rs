@@ -85,7 +85,7 @@ pub fn run(dir: &str) -> Result<i32> {
     let (_claim, waited) = claim(&dir);
     // The worker this one waited for may have done the work.
     let made = dir.join(library::TRANSCRIPT);
-    let done = if waited && library::written_since(&made, asked) {
+    let done = if waited && library::transcribed_since(&dir, asked) {
         Ok(made)
     } else {
         work(&dir, &key)
@@ -211,7 +211,11 @@ pub fn rerender(dir: &Path) -> Result<bool> {
 }
 
 fn work(dir: &Path, key: &str) -> Result<PathBuf> {
-    let (cfg, _) = Config::load();
+    // With the defaults it would be another transcriber's transcript.
+    let (cfg, broken) = Config::load();
+    if let Some(e) = broken {
+        return Err(anyhow!("the config cannot be read: {e}"));
+    }
     let stt = crate::stt::resolve_backend(&cfg);
     let use_stt = uses_legacy_default_command(&cfg.transcribe.command)
         && !matches!(stt, crate::stt::ResolvedStt::Voxtype);

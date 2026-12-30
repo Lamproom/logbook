@@ -57,11 +57,12 @@ impl Default for BarConfig {
 pub struct MeetingConfig {
     /// One folder per meeting goes here, named by its start time.
     pub dir: String,
-    /// Seconds per chunk file.
+    /// Seconds per chunk file, 10 to a day.
     pub chunk: u64,
     /// pw-record's `--target`; empty records the default input.
     pub source: String,
-    /// Turn on swaync's do not disturb while recording, and restore it after.
+    /// Turn on do not disturb (Telegraph's, else swaync's) while recording,
+    /// and restore it after.
     pub dnd: bool,
     /// Queue a transcript when a meeting stops.
     pub transcribe: bool,
@@ -150,6 +151,8 @@ pub struct DictateConfig {
     pub max_secs: u64,
     /// Record native dictations in `~/.local/share/logbook/dictation-history.jsonl`.
     pub history: bool,
+    /// Days native dictations are kept; 0 keeps everything.
+    pub retention_days: u32,
     /// Window app IDs that receive `Ctrl+Shift+V` instead of `Ctrl+V`.
     pub terminal_classes: Vec<String>,
 }
@@ -160,6 +163,7 @@ impl Default for DictateConfig {
             delivery: "paste".into(),
             max_secs: 60,
             history: true,
+            retention_days: 0,
             terminal_classes: vec![
                 "kitty".into(),
                 "float-term".into(),
@@ -374,6 +378,11 @@ impl Config {
                 e
             )
         })
+    }
+
+    /// Seconds per chunk, within what a chunk can sensibly be.
+    pub fn chunk_secs(&self) -> u64 {
+        self.meeting.chunk.clamp(10, 86_400)
     }
 
     pub fn meeting_dir(&self) -> std::path::PathBuf {
