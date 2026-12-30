@@ -22,7 +22,7 @@
 
 <p align="center">
   <a href="https://github.com/Lamproom/logbook/releases/latest"><img src="https://img.shields.io/github/v/release/Lamproom/logbook?color=88c0d0&amp;label=release" alt="Latest release"></a>
-  <img src="https://img.shields.io/badge/status-early%20(0.9)-ebcb8b" alt="Early, version 0.9">
+  <img src="https://img.shields.io/badge/status-early%20(0.10)-ebcb8b" alt="Early, version 0.10">
   <img src="https://img.shields.io/badge/Arch%20%2B%20Hyprland%20first-Linux%20%C2%B7%20Wayland-a3be8c" alt="Arch and Hyprland first; Linux with Wayland">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-b48ead" alt="MIT license"></a>
 </p>
@@ -141,7 +141,7 @@ logbook setup --systemd
 After an upgrade, `logbook restart` moves the daemon and the drawer to the new
 version. It refuses while something records.
 
-Logbook is at 0.9 and runs on Linux with Wayland and PipeWire; Hyprland gets
+Logbook is at 0.10 and runs on Linux with Wayland and PipeWire; Hyprland gets
 the exact-icon anchoring. Grab a tarball from the
 [releases](https://github.com/Lamproom/logbook/releases) or build it:
 
