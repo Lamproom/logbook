@@ -108,8 +108,8 @@ dependencies = [
 
 [[package]]
 name = "bar-anchor"
-version = "0.15.6"
-source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.15.6#a3f893d29c06738547b9009c24bb1d7a01012f61"
+version = "0.17.0"
+source = "git+https://github.com/Lamproom/bar-anchor?tag=v0.17.0#8e208062c47022f85fd21fd03f77f61ab255d754"
 dependencies = [
  "anyhow",
  "async-channel",
@@ -1082,7 +1082,7 @@ checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
 name = "logbook"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
@@ -1104,7 +1104,7 @@ dependencies = [
 
 [[package]]
 name = "logbook-board"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "async-channel",
  "bar-anchor",
@@ -1117,7 +1117,7 @@ dependencies = [
 
 [[package]]
 name = "logbook-core"
-version = "0.10.0"
+version = "0.10.1"
 dependencies = [
  "anyhow",
  "bar-anchor",
