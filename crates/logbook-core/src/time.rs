@@ -314,6 +314,67 @@ pub fn rfc3339(s: &str) -> Option<f64> {
     Some(secs as f64 + frac)
 }
 
+/// Parses a timestamp given as `SS`, `SS.fff`, `MM:SS`, `MM:SS.fff`,
+/// `HH:MM:SS`, or `HH:MM:SS.fff` into seconds.
+pub fn parse_timestamp(s: &str) -> Option<f64> {
+    let s = s.trim();
+    if s.is_empty() || s.starts_with('+') || s.starts_with('-') {
+        return None;
+    }
+    let parse_secs = |part: &str| -> Option<f64> {
+        if part.is_empty() || part.starts_with('+') || part.starts_with('-') {
+            return None;
+        }
+        if !part.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+            return None;
+        }
+        if part.bytes().filter(|b| *b == b'.').count() > 1 {
+            return None;
+        }
+        let v: f64 = part.parse().ok()?;
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+    let parts: Vec<&str> = s.split(':').collect();
+    match parts.as_slice() {
+        [secs] => parse_secs(secs),
+        [mins, secs] => {
+            let m = num(mins)? as f64;
+            let sc = parse_secs(secs)?;
+            (sc < 60.0).then_some(m * 60.0 + sc)
+        }
+        [hours, mins, secs] => {
+            let h = num(hours)? as f64;
+            let m = num(mins)?;
+            let sc = parse_secs(secs)?;
+            (m < 60 && sc < 60.0).then_some(h * 3600.0 + m as f64 * 60.0 + sc)
+        }
+        _ => None,
+    }
+}
+
+/// `01:02` under an hour, `01:02:03` at an hour or longer.
+pub fn frame_clock(secs: f64) -> String {
+    let s = secs.max(0.0).floor() as u64;
+    if s < 3600 {
+        format!("{:02}:{:02}", s / 60, s % 60)
+    } else {
+        format!("{:02}:{:02}:{:02}", s / 3600, (s / 60) % 60, s % 60)
+    }
+}
+
+/// Seconds formatted for a `logbook:<file>@<seconds>` source tag.
+pub fn format_source_secs(secs: f64) -> String {
+    let s = secs.max(0.0);
+    if (s - s.round()).abs() < 1e-3 {
+        format!("{}", s.round() as u64)
+    } else {
+        format!("{s:.3}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
+
 /// `01:02:03`.
 pub fn clock(secs: f64) -> String {
     let s = secs.max(0.0).floor() as u64;
@@ -468,6 +529,35 @@ mod tests {
         assert_eq!(length(134.0), "2:14");
         assert_eq!(length(52.0 * 60.0 + 10.0), "52 min");
         assert_eq!(length(3900.0), "1 h 05");
+    }
+
+    #[test]
+    fn timestamps_and_frame_formatting() {
+        assert_eq!(parse_timestamp("0"), Some(0.0));
+        assert_eq!(parse_timestamp("42.5"), Some(42.5));
+        assert_eq!(parse_timestamp("90"), Some(90.0));
+        assert_eq!(parse_timestamp("02:15"), Some(135.0));
+        assert_eq!(parse_timestamp("2:05.25"), Some(125.25));
+        assert_eq!(parse_timestamp("01:02:03"), Some(3723.0));
+        assert_eq!(parse_timestamp("01:02:03.5"), Some(3723.5));
+        assert_eq!(parse_timestamp(" 12:34 "), Some(754.0));
+        for bad in [
+            "", "-5", "+5", "1:60", "1:02:60", "1:60:00", "1:2:3:4", "abc", "1:-2", "1:2.3.4",
+            "NaN", "inf",
+        ] {
+            assert_eq!(parse_timestamp(bad), None, "expected None for {bad:?}");
+        }
+        assert_eq!(frame_clock(0.0), "00:00");
+        assert_eq!(frame_clock(65.9), "01:05");
+        assert_eq!(frame_clock(3599.9), "59:59");
+        assert_eq!(frame_clock(3600.0), "01:00:00");
+        assert_eq!(frame_clock(3725.4), "01:02:05");
+        assert_eq!(format_source_secs(-2.0), "0");
+        assert_eq!(format_source_secs(12.0), "12");
+        assert_eq!(format_source_secs(12.0004), "12");
+        assert_eq!(format_source_secs(12.5), "12.5");
+        assert_eq!(format_source_secs(12.3456), "12.346");
+        assert_eq!(format_source_secs(12.340), "12.34");
     }
 
     #[test]

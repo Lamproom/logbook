@@ -1785,3 +1785,109 @@ fn a_sync_note_keeps_its_symlink_and_a_file_that_is_no_text() {
     assert!(!append(&latin).status.success());
     assert_eq!(std::fs::read(&latin).unwrap(), b"caf\xe9\n");
 }
+
+#[test]
+fn frame_grabs_png_and_hands_it_to_lineside() {
+    let mut r = Rig::new("dnd = false");
+    // Override ffmpeg to preserve MP4 bytes on loudnorm and write a PNG on -frames:v.
+    script(
+        &r.root.join("bin/ffmpeg"),
+        r#"#!/bin/sh
+echo "$@" >> "$CTL/ffmpeg.log"
+is_frame=0
+in=""
+prev=""
+for arg in "$@"; do
+  if [ "$arg" = "-frames:v" ]; then is_frame=1; fi
+  if [ "$prev" = "-i" ]; then in="$arg"; fi
+  prev="$arg"
+  out="$arg"
+done
+if [ "$is_frame" = 1 ]; then
+  printf '\211PNG\r\n\032\nfake' > "$out"
+else
+  cp "$in" "$out"
+fi
+"#,
+    );
+    script(
+        &r.root.join("bin/lineside"),
+        r#"#!/bin/sh
+png="$2"
+mode="$(stat -c %a "$png")"
+echo "mode=$mode path=$png args=$*" >> "$CTL/lineside.log"
+echo '{"id":42,"source":"test"}'
+"#,
+    );
+    r.up();
+    assert_eq!(r.cmd("start", "screen")["ok"], true);
+    nap(250);
+    let m = r.ask(json!({"cmd":"mark","note":"slide change"}));
+    assert_eq!(m["ok"], true, "{m}");
+    let video = PathBuf::from(r.snap()["screen"]["path"].as_str().unwrap());
+    assert_eq!(r.snap()["screen"]["marks"].as_array().unwrap().len(), 1);
+    r.cmd("stop", "screen");
+    r.until("screen capture saved", |r| {
+        r.snap()["saving"].as_array().unwrap().is_empty()
+    });
+
+    // Sidecar marks file exists beside the capture.
+    let stem = video.file_stem().unwrap().to_string_lossy().into_owned();
+    let file_name = video.file_name().unwrap().to_string_lossy().into_owned();
+    let sidecar = video.with_file_name(format!("{stem}.marks.json"));
+    assert!(sidecar.exists(), "expected {}", sidecar.display());
+    assert!(r
+        .read(&format!("videos/{stem}.marks.json"))
+        .contains("slide change"));
+
+    // Invalid and out-of-range timestamps fail cleanly.
+    let bad = r
+        .command(&["frame", "latest", "--at", "bad"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+    let past = r
+        .command(&["frame", "latest", "--at", "05:00"])
+        .output()
+        .unwrap();
+    assert!(
+        !past.status.success(),
+        "{}",
+        String::from_utf8_lossy(&past.stderr)
+    );
+
+    // Valid frame grab writes private PNG under runtime dir and deletes it.
+    let ok = r
+        .command(&["frame", "latest", "--at", "00:01", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        ok.status.success(),
+        "stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&ok.stdout),
+        String::from_utf8_lossy(&ok.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ok.stdout).contains("\"id\":42"));
+
+    let ls_log = r.read("ctl/lineside.log");
+    assert!(ls_log.contains("mode=600"), "{ls_log}");
+    assert!(
+        ls_log.contains(&format!("path={}/run/frame-", r.root.display())),
+        "{ls_log}"
+    );
+    assert!(!ls_log.contains("path=/tmp/frame-"), "{ls_log}");
+    assert!(
+        ls_log.contains(&format!(
+            "--app logbook --what {stem} at 00:01 --from logbook:{file_name}@1 --json"
+        )),
+        "{ls_log}"
+    );
+
+    // Temp PNG is removed after lineside returns.
+    let leftover: Vec<_> = std::fs::read_dir(r.root.join("run"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with("frame-"))
+        .collect();
+    assert!(leftover.is_empty(), "{leftover:?}");
+}

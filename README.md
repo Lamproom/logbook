@@ -96,15 +96,16 @@ dictate.
 ## What's in the drawer
 
 <p align="center">
-  <img src="docs/assets/drawer.png" width="410" alt="The Logbook drawer open on its Now tab, on air: a meeting recording from the default input with a red running clock, a level meter, a field for a quick note, two marks with their times, and Stop, Mark and Note buttons. Below it the three most recent recordings: two meetings with buttons to copy the meeting for an agent, its transcript and its brief, and a screen capture with an Open button.">
+  <img src="docs/assets/drawer.png" width="410" alt="The Logbook drawer open on its Now tab, on air: a meeting recording from the default input with a red running clock, a level meter, a field for a quick note, two marks with their times, and Stop, Mark and Note buttons. Below it the three most recent recordings: two meetings with buttons to copy the meeting for an agent, its transcript and its brief, and a screen capture with Open and Frame buttons.">
 </p>
 
 **Now:** the live recording with its clock, a level meter, Stop and Mark, or
 Record meeting, Record screen and Dictate when you're off air. Below that,
 any other app on the mic, the transcript being made (with a progress bar and
 what it's queued behind) and the three most recent recordings.
-**Recordings:** every meeting and capture with its length, Open, Copy and
-Transcribe. **Transcripts:** what's queued, what failed (with Retry) and
+**Recordings:** every meeting and capture with its length, Open, Frame (to grab
+a timestamp or mark to [Lineside](https://github.com/Lamproom/lineside)), Copy
+and Transcribe. **Transcripts:** what's queued, what failed (with Retry) and
 every meeting's transcript. **Dictations:** your dictation history, newest
 first, with Copy and Type it again (into the window you were in), Pause, and
 Search and correct (when using the optional `voxtype` backend). <kbd>1</kbd>-<kbd>4</kbd> and <kbd>Tab</kbd> switch tabs,
@@ -264,6 +265,8 @@ logbook start | stop [what]          stop with no argument stops everything
 logbook mark [--kind K] [--at S] [NOTE...]
                                      drop a tagged mark and aside at this moment
 logbook mark --prompt                open the anchored quick-note popover
+logbook frame [recording|latest] [--at MM:SS] [--json]
+                                     grab a frame from a screen capture to Lineside
 logbook greenroom [--meeting TITLE] [--join-url URL] [--device PATH]
                                      check camera, mic and lights before a call
 logbook dictate [toggle|start|stop|cancel|status]

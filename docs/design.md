@@ -233,6 +233,18 @@ in its MP4 header, or no file, is "Screen recording failed", not a saved one,
 and gets no loudness pass. A recorder that ended by itself is said to have. The snapshot lists captures in the
 pass as `saving`, and the next capture can record meanwhile.
 
+**Screen marks and frames.** `logbook mark` while a screen capture records
+saves a mark to `<stem>.marks.json` beside the capture (seconds since start).
+If a meeting and a screen capture record together, a bare `logbook mark`
+records the mark in both. `logbook frame [recording|latest] [--at MM:SS]
+[--json]` extracts a single PNG frame via `ffmpeg` into a private `0600` file
+under `$XDG_RUNTIME_DIR/logbook` (never `/tmp`), hands it to
+`lineside add FILE --app logbook --what '<stem> at MM:SS' --from
+logbook:<file>@<seconds>`, and deletes the temp PNG on exit. When `--at` is
+omitted it defaults to `00:00`. Screen rows in the drawer have a `Frame`
+button that opens an inline picker offering the capture's marks, `Start`,
+`Mid` (when at least 2 seconds long), and a custom `MM:SS` entry.
+
 ### Do not disturb
 
 While a meeting (`meeting.dnd`) or screen capture (`screen.dnd`) records,

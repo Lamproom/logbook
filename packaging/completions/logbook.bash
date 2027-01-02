@@ -3,7 +3,7 @@ _logbook() {
     local cur=${COMP_WORDS[COMP_CWORD]}
     local prev=${COMP_WORDS[COMP_CWORD-1]}
     if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=($(compgen -W "toggle show hide start stop mark greenroom dictate queue transcribe brief queue-brief copy followups sync-append meta list bar status doctor setup daemon restart help --version" -- "$cur"))
+        COMPREPLY=($(compgen -W "toggle show hide start stop mark frame greenroom dictate queue transcribe brief queue-brief copy followups sync-append meta list bar status doctor setup daemon restart help --version" -- "$cur"))
         return
     fi
     case $prev in
@@ -17,6 +17,7 @@ _logbook() {
         start) COMPREPLY=($(compgen -W "meeting screen" -- "$cur")) ;;
         stop) COMPREPLY=($(compgen -W "meeting screen" -- "$cur")) ;;
         mark) COMPREPLY=($(compgen -W "--kind --at --prompt --center" -- "$cur")) ;;
+        frame) COMPREPLY=($(compgen -W "--at --json latest" -- "$cur") $(compgen -f -- "$cur")) ;;
         greenroom) COMPREPLY=($(compgen -W "--meeting --join-url --device" -- "$cur")) ;;
         dictate) COMPREPLY=($(compgen -W "--json toggle start stop cancel status history" -- "$cur")) ;;
         queue) COMPREPLY=($(compgen -W "" -- "$cur") $(compgen -d -- "$cur")) ;;

@@ -35,6 +35,8 @@ pub enum Msg {
     Disconnected,
     /// Something the user asked for did not work.
     Problem(String),
+    /// A short confirmation flashed in the notice strip.
+    Notice(String),
     /// The program was replaced and its daemon went away.
     Quit,
     /// The config changed.
@@ -193,7 +195,7 @@ fn live_sig(s: &Snapshot) -> String {
                 m.stopping,
             )
         }),
-        s.screen.as_ref().map(|x| (&x.path, x.phase)),
+        s.screen.as_ref().map(|x| (&x.path, x.phase, &x.marks)),
         s.saving.iter().map(|x| &x.path).collect::<Vec<_>>(),
         s.dictation,
         s.stt_backend,
@@ -588,8 +590,20 @@ impl Board {
         });
     }
 
-    /// Runs a `logbook` CLI action (e.g. `copy --for-agent`, `sync-append`)
-    /// off the main thread and surfaces any error in the notice strip.
+    /// Runs a `logbook` CLI action off the main thread, flashing `ok_msg`
+    /// on success or surfacing any error in the notice strip.
+    fn run_cli_notice(&self, args: Vec<String>, ok_msg: String) {
+        let tx = self.tx.clone();
+        std::thread::spawn(move || {
+            let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+            let msg = match run_logbook_wait(&refs) {
+                Ok(()) => Msg::Notice(ok_msg),
+                Err(e) => Msg::Problem(e),
+            };
+            let _ = tx.send_blocking(msg);
+        });
+    }
+
     fn run_cli(&self, args: Vec<String>) {
         let tx = self.tx.clone();
         std::thread::spawn(move || {
@@ -735,6 +749,10 @@ impl Board {
                 if self.shell.is_open() {
                     self.render();
                 }
+            }
+            Msg::Notice(text) => {
+                self.notice
+                    .flash(&text, Tone::Info, bar_anchor::widgets::FLASH);
             }
             Msg::Quit => self.quit(),
             Msg::Event(Event::Show { anchor }) => self.show(anchor),
@@ -1253,6 +1271,9 @@ impl Board {
                 since: x.started,
             });
             c.append(&big);
+            if !x.marks.is_empty() {
+                c.append(&marks_well(&x.marks));
+            }
             let btns = gtk::Box::new(gtk::Orientation::Horizontal, 8);
             btns.add_css_class("actions");
             let stop = button(STOP, "Stop", &["danger"]);
@@ -1261,7 +1282,17 @@ impl Board {
                     what: Some(What::Screen),
                 })
             });
+            let mark = button(FLAG, "Mark", &[]);
+            mark.set_tooltip_text(Some("Drop a mark at this moment (m)"));
+            self.bind(&mark, |d| {
+                d.ask(Request::Mark {
+                    note: None,
+                    kind: None,
+                    at: None,
+                })
+            });
             btns.append(&stop);
+            btns.append(&mark);
             c.append(&btns);
             self.live.append(&c);
         }
@@ -1534,7 +1565,12 @@ impl Board {
                     sub.push(plural(r.followups, "follow-up"));
                 }
             }
-            Kind::Screen => sub.push(file_name(&r.path)),
+            Kind::Screen => {
+                if r.marks > 0 {
+                    sub.push(plural(r.marks, "mark"));
+                }
+                sub.push(file_name(&r.path));
+            }
         }
         let said = sub.join(" \u{b7} ");
         let line = gtk::Box::new(gtk::Orientation::Horizontal, 8);
@@ -1563,15 +1599,128 @@ impl Board {
             b
         };
         if r.kind == Kind::Screen {
+            let chips = kit::WrapBox::new(6, 5);
+            chips.add_css_class("chips");
             let b = button(PLAY, "Open", &["flat-chip"]);
             let p = path.clone();
             self.bind(&b, move |d| d.launch("xdg-open", &[&p]));
-            row.append(&b);
+            chips.append(&b);
+
+            let picker = gtk::Box::new(gtk::Orientation::Vertical, 6);
+            picker.add_css_class("marks-well");
+            picker.add_css_class("frame-picker");
+            picker.set_visible(false);
+
+            let frame_btn = button(CAMERA, "Frame", &["flat-chip"]);
+            frame_btn.set_tooltip_text(Some("Grab a frame to Lineside"));
+            let picker_ref = picker.downgrade();
+            let rec_path = path.clone();
+            let rec_len = r.length;
+            self.bind(&frame_btn, move |d| {
+                let Some(box_w) = picker_ref.upgrade() else {
+                    return;
+                };
+                if box_w.is_visible() {
+                    box_w.set_visible(false);
+                    return;
+                }
+                clear(&box_w);
+                let marks_wrap = kit::WrapBox::new(6, 5);
+                let marks = logbook_core::library::read_screen_marks(Path::new(&rec_path));
+                let add_pick = |lbl: &str, tip: &str, at_secs: f64| {
+                    let chip = button(CAMERA, lbl, &["flat-chip"]);
+                    chip.set_tooltip_text(Some(tip));
+                    let p_cli = rec_path.clone();
+                    let at_arg = logbook_core::time::format_source_secs(at_secs);
+                    let at_lbl = logbook_core::time::frame_clock(at_secs);
+                    let hide_ref = box_w.downgrade();
+                    d.bind(&chip, move |d| {
+                        if let Some(w) = hide_ref.upgrade() {
+                            w.set_visible(false);
+                        }
+                        d.run_cli_notice(
+                            vec!["frame".into(), p_cli.clone(), "--at".into(), at_arg.clone()],
+                            format!("Frame at {at_lbl} sent to Lineside"),
+                        );
+                    });
+                    marks_wrap.append(&chip);
+                };
+                for m in &marks {
+                    let ts = logbook_core::time::frame_clock(m.at);
+                    let lbl = match m.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(n) => {
+                            let short: String = n.chars().take(18).collect();
+                            if n.chars().count() > 18 {
+                                format!("{ts} {short}...")
+                            } else {
+                                format!("{ts} {short}")
+                            }
+                        }
+                        None => ts.clone(),
+                    };
+                    let tip = match m.note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                        Some(n) => format!("Grab frame at {ts}: {n}"),
+                        None => format!("Grab frame at {ts}"),
+                    };
+                    add_pick(&lbl, &tip, m.at);
+                }
+                add_pick("Start", "Grab frame at 00:00", 0.0);
+                if rec_len >= 2.0 {
+                    let mid = rec_len / 2.0;
+                    let mid_lbl = logbook_core::time::frame_clock(mid);
+                    add_pick("Mid", &format!("Grab frame at {mid_lbl}"), mid);
+                }
+                box_w.append(&marks_wrap);
+
+                let crow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                let entry = gtk::Entry::new();
+                entry.add_css_class("note-entry");
+                entry.set_width_chars(10);
+                entry.set_hexpand(true);
+                entry.set_placeholder_text(Some("MM:SS"));
+                let submit: Rc<dyn Fn()> = Rc::new({
+                    let w = Rc::downgrade(d);
+                    let e_ref = entry.downgrade();
+                    let hide_ref = box_w.downgrade();
+                    let p_cli = rec_path.clone();
+                    move || {
+                        let (Some(d), Some(e)) = (w.upgrade(), e_ref.upgrade()) else {
+                            return;
+                        };
+                        let raw = e.text().trim().to_string();
+                        let at = if raw.is_empty() {
+                            "00:00".to_string()
+                        } else {
+                            raw
+                        };
+                        if let Some(bw) = hide_ref.upgrade() {
+                            bw.set_visible(false);
+                        }
+                        d.run_cli_notice(
+                            vec!["frame".into(), p_cli.clone(), "--at".into(), at.clone()],
+                            format!("Frame at {at} sent to Lineside"),
+                        );
+                    }
+                });
+                let submit_enter = Rc::clone(&submit);
+                entry.connect_activate(move |_| submit_enter());
+                let grab = button(CAMERA, "Grab", &["flat-chip"]);
+                grab.connect_clicked(move |_| submit());
+                crow.append(&entry);
+                crow.append(&grab);
+                box_w.append(&crow);
+                box_w.set_visible(true);
+                entry.grab_focus();
+            });
+            chips.append(&frame_btn);
+
             let dir = Path::new(&path)
                 .parent()
                 .map(|d| d.display().to_string())
                 .unwrap_or_default();
-            row.append(&folder(dir));
+            chips.append(&folder(dir));
+            outer.append(&chips);
+            outer.append(&picker);
         } else if r.transcript == Transcript::Ready {
             let chips = kit::WrapBox::new(6, 5);
             chips.add_css_class("chips");
@@ -2180,6 +2329,13 @@ mod tests {
                 calendar_summary: Some("10:00-10:45 \u{b7} 4 people".into()),
                 ..Default::default()
             }),
+            Snapshot {
+                screen: Some(Screen {
+                    marks: vec![Mark::bare(5.0)],
+                    ..Default::default()
+                }),
+                ..base.clone()
+            },
         ];
         let sigs: std::collections::HashSet<String> = all.iter().map(live_sig).collect();
         assert_eq!(sigs.len(), all.len(), "{sigs:#?}");

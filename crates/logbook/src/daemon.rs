@@ -1294,9 +1294,9 @@ fn stop_meeting(d: &Shared, why: Option<String>) -> Option<String> {
     Some("meeting stopped".into())
 }
 
-/// Marks this moment (or a frozen `at` offset), in seconds of the meeting's
-/// audio: that is what the transcript is cut by, and unlike the clock it does
-/// not move on while the machine sleeps or the mic is away.
+/// Marks this moment (or a frozen `at` offset) in the active meeting and/or
+/// screen capture. Meeting offsets are seconds of audio so a suspend or clock
+/// step does not move them; screen capture offsets are seconds since start.
 fn mark(
     d: &Shared,
     note: Option<String>,
@@ -1309,10 +1309,58 @@ fn mark(
         .filter(|s| !s.is_empty())
         .map(String::from);
     let kind = kind.unwrap_or_default();
-    let dir = match &d.lock().meeting {
-        Some(m) if !m.info.stopping => m.info.dir.clone(),
-        _ => return Err(anyhow!("no meeting is recording")),
+    let (meeting_dir, screen_only) = {
+        let st = d.lock();
+        match &st.meeting {
+            Some(m) if !m.info.stopping => (Some(m.info.dir.clone()), false),
+            _ if st.screen.as_ref().is_some_and(|s| s.rec.is_some()) => (None, true),
+            _ => return Err(anyhow!("no meeting or screen capture is recording")),
+        }
     };
+    let push_mark = |marks: &mut Vec<Mark>, at: f64| -> (usize, String) {
+        let next_n = marks.len() + 1;
+        let id = format!("m{next_n}");
+        marks.push(Mark {
+            id: Some(id.clone()),
+            at,
+            created_at: Some(time::iso8601(now())),
+            kind,
+            note: note.clone(),
+        });
+        marks.sort_by(|a, b| a.at.total_cmp(&b.at));
+        let n = marks
+            .iter()
+            .position(|x| x.id.as_deref() == Some(id.as_str()))
+            .map(|i| i + 1)
+            .unwrap_or(marks.len());
+        (n, id)
+    };
+    if screen_only {
+        let mut st = d.lock();
+        let Some(s) = st.screen.as_mut().filter(|s| s.rec.is_some()) else {
+            return Err(anyhow!("no meeting or screen capture is recording"));
+        };
+        let at = match at_override {
+            Some(t) if t.is_finite() && t >= 0.0 => t,
+            _ => (now() - s.info.started).max(0.0),
+        };
+        let mut marks = s.info.marks.clone();
+        let (n, _) = push_mark(&mut marks, at);
+        library::write_screen_marks(Path::new(&s.info.path), &marks)?;
+        s.info.marks = marks;
+        refresh(&mut st);
+        drop(st);
+        flush(d);
+        let mut msg = format!("mark {n} at {}", time::clock(at));
+        if kind != MarkKind::Mark {
+            msg.push_str(&format!(" [{}]", kind.as_str()));
+        }
+        if let Some(txt) = note {
+            msg.push_str(&format!(": {txt}"));
+        }
+        return Ok(msg);
+    }
+    let dir = meeting_dir.unwrap();
     let at = match at_override {
         Some(t) if t.is_finite() && t >= 0.0 => t,
         _ => library::audio_secs(Path::new(&dir)),
@@ -1326,23 +1374,20 @@ fn mark(
         return Err(anyhow!("no meeting is recording"));
     };
     let mut marks = m.info.marks.clone();
-    let next_n = marks.len() + 1;
-    let id = format!("m{next_n}");
-    marks.push(Mark {
-        id: Some(id.clone()),
-        at,
-        created_at: Some(time::iso8601(now())),
-        kind,
-        note: note.clone(),
-    });
-    marks.sort_by(|a, b| a.at.total_cmp(&b.at));
+    let (n, _) = push_mark(&mut marks, at);
     library::write_marks(Path::new(&dir), &marks)?;
-    let n = marks
-        .iter()
-        .position(|x| x.id.as_deref() == Some(id.as_str()))
-        .map(|i| i + 1)
-        .unwrap_or(marks.len());
     m.info.marks = marks;
+    if at_override.is_none() {
+        if let Some(s) = st.screen.as_mut().filter(|s| s.rec.is_some()) {
+            let sat = (now() - s.info.started).max(0.0);
+            let mut smarks = s.info.marks.clone();
+            push_mark(&mut smarks, sat);
+            match library::write_screen_marks(Path::new(&s.info.path), &smarks) {
+                Ok(()) => s.info.marks = smarks,
+                Err(e) => log!("cannot write screen marks for {}: {e}", s.info.path),
+            }
+        }
+    }
     refresh(&mut st);
     drop(st);
     flush(d);
@@ -1552,6 +1597,7 @@ fn start_screen(d: &Shared, geometry: Option<String>) -> Result<String> {
                 started: t,
                 phase: ScreenPhase::Recording,
                 geometry: geometry.unwrap_or_else(|| "desktop".into()),
+                marks: vec![],
                 processing_since: None,
             },
             pid: rec.pid(),

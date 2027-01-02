@@ -198,8 +198,9 @@ def rec_row(r: Rec, i: int) -> kit.Box:
     if r.action == "Transcribe":
         row.append(button(DOC, "Transcribe", "flat-chip"))
     if r.action == "Open":
-        row.append(button(PLAY, "Open", "flat-chip", spot=f"open:{i}"))
-    return kit.VBox([kit.HBox([*row, folder], 10)], 5, "row")
+        chips = [button(PLAY, "Open", "flat-chip", spot=f"open:{i}"),
+                 button(CAMERA, "Frame", "flat-chip", spot=f"frame:{i}"), folder]
+        return kit.VBox([kit.HBox(row, 10), kit.HBox(chips, 6, "chips")], 5, "row")
 
 
 def footer_hints(hints) -> kit.Box:

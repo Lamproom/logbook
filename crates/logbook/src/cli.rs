@@ -24,6 +24,8 @@ Usage:
   logbook mark [--kind K] [--at S] [NOTE...]
                                       mark this moment with an optional tag and aside
   logbook mark --prompt [--center]    open the anchored quick-note popover
+  logbook frame [recording|latest] [--at MM:SS] [--json]
+                                      grab a frame from a screen capture to Lineside
   logbook greenroom [--meeting TITLE] [--join-url URL] [--device PATH]
                                       check your camera, mic and lights before a
                                       call; Join lets the camera go first
@@ -84,6 +86,7 @@ fn flags(command: &str) -> &'static [&'static str] {
             "--for-agent",
         ],
         "mark" => &["--prompt", "--center"],
+        "frame" => &["--json"],
         "copy" => &["--brief", "--for-agent", "--path"],
         "followups" => &["--apply"],
         "sync-append" => &["--dry-run"],
@@ -97,6 +100,7 @@ fn flags(command: &str) -> &'static [&'static str] {
 fn value_flags(command: &str) -> &'static [&'static str] {
     match command {
         "mark" => &["--kind", "--at"],
+        "frame" => &["--at"],
         "sync-append" => &["--target"],
         "meta" => &["--title"],
         _ => &[],
@@ -276,6 +280,7 @@ pub fn run(args: &[String]) -> Result<i32> {
             say_ensuring(Request::Mark { note, kind, at })
         }
         Some("greenroom") => greenroom(rest),
+        Some("frame") => frame(rest),
         Some("dictate") => {
             let (wlist, _) = parse_opts("dictate", rest, false)?;
             let action = wlist.first().copied().unwrap_or("toggle");
@@ -446,6 +451,163 @@ fn resolve_meeting(dir: Option<&str>, prefer_brief: bool) -> Result<PathBuf> {
             Ok(PathBuf::from(&r.path))
         }
     }
+}
+
+fn resolve_screen(arg: Option<&str>) -> Result<PathBuf> {
+    match arg {
+        None | Some("latest") => {
+            let recs = recordings();
+            let Some(r) = recs.iter().find(|r| r.kind == Kind::Screen) else {
+                return Err(anyhow!("no screen recordings found"));
+            };
+            Ok(PathBuf::from(&r.path))
+        }
+        Some(s) => {
+            let p = paths::expand(s);
+            if p.is_file() {
+                return Ok(p.canonicalize().unwrap_or(p));
+            }
+            let (cfg, _) = Config::load();
+            let in_dir = cfg.screen_dir().join(s);
+            if in_dir.is_file() {
+                return Ok(in_dir.canonicalize().unwrap_or(in_dir));
+            }
+            Err(anyhow!("screen recording not found: {s}"))
+        }
+    }
+}
+
+struct TempFile(PathBuf);
+
+impl Drop for TempFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn create_private_temp_png() -> Result<TempFile> {
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = paths::runtime_dir();
+    if let Some(p) = paths::runtime_dir_problem(&dir) {
+        return Err(anyhow!("{p}"));
+    }
+    std::fs::create_dir_all(&dir)?;
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = dir.join(format!("frame-{pid}-{seq}.png"));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(_) => return Ok(TempFile(path)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(anyhow!("cannot create {}: {e}", path.display())),
+        }
+    }
+    Err(anyhow!("cannot allocate a temporary frame file"))
+}
+
+fn frame(args: &[String]) -> Result<i32> {
+    let (wlist, kv) = parse_opts("frame", args, false)?;
+    if wlist.len() > 1 {
+        return Err(anyhow!(
+            "usage: logbook frame [recording|latest] [--at MM:SS] [--json]"
+        ));
+    }
+    let video = resolve_screen(wlist.first().copied())?;
+    let secs = match opt_value(&kv, "--at") {
+        Some(raw) => time::parse_timestamp(&raw)
+            .ok_or_else(|| anyhow!("invalid `--at` timestamp `{raw}` (use MM:SS or seconds)"))?,
+        None => 0.0,
+    };
+    let file_name = video
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    if let Some(dur) = logbook_core::media::read_mp4(&video).filter(|d| *d > 0.0) {
+        if secs > dur + 0.5 {
+            return Err(anyhow!(
+                "timestamp {} is past the end of {} ({})",
+                time::frame_clock(secs),
+                file_name,
+                time::length(dur)
+            ));
+        }
+    }
+    if paths::which("ffmpeg").is_none() {
+        return Err(anyhow!("ffmpeg is not installed"));
+    }
+    if paths::which("lineside").is_none() {
+        return Err(anyhow!("lineside is not installed"));
+    }
+    let tmp = create_private_temp_png()?;
+    let secs_arg = time::format_source_secs(secs);
+    let ff = std::process::Command::new("ffmpeg")
+        .args([
+            "-nostdin",
+            "-y",
+            "-loglevel",
+            "error",
+            "-ss",
+            &secs_arg,
+            "-i",
+        ])
+        .arg(&video)
+        .args(["-frames:v", "1"])
+        .arg(&tmp.0)
+        .stdin(std::process::Stdio::null())
+        .output()
+        .map_err(|e| anyhow!("cannot run ffmpeg: {e}"))?;
+    if !ff.status.success() {
+        let err = String::from_utf8_lossy(&ff.stderr);
+        let msg = err.trim();
+        return Err(if msg.is_empty() {
+            anyhow!("ffmpeg exited with {}", ff.status)
+        } else {
+            anyhow!("ffmpeg: {msg}")
+        });
+    }
+    if !std::fs::metadata(&tmp.0).is_ok_and(|m| m.len() > 0) {
+        return Err(anyhow!("no frame at {}", time::frame_clock(secs)));
+    }
+    let stem = video
+        .file_stem()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| file_name.clone());
+    let at_label = time::frame_clock(secs);
+    let what = format!("{stem} at {at_label}");
+    let clean_file = file_name.replace(['\r', '\n', '\0'], "");
+    let from = format!("logbook:{clean_file}@{secs_arg}");
+    let mut cmd = std::process::Command::new("lineside");
+    cmd.arg("add")
+        .arg(&tmp.0)
+        .args(["--app", "logbook", "--what", &what, "--from", &from])
+        .stdin(std::process::Stdio::null());
+    if flag(args, "--json") {
+        cmd.arg("--json");
+    }
+    let out = cmd
+        .output()
+        .map_err(|e| anyhow!("cannot run lineside: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let msg = err.trim();
+        return Err(if msg.is_empty() {
+            anyhow!("lineside add exited with {}", out.status)
+        } else {
+            anyhow!("lineside: {msg}")
+        });
+    }
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    if !stdout.is_empty() {
+        print!("{stdout}");
+    }
+    Ok(0)
 }
 
 fn show_meeting(dir: Option<&str>, args: &[String]) -> Result<i32> {
@@ -1373,7 +1535,11 @@ fn doctor(json: bool) -> Result<i32> {
             Err(e) => check(Some(false), "screen picker", &format!("{e:#}")),
         }
         match paths::which("ffmpeg") {
-            Some(_) => check(Some(true), "ffmpeg", "normalizes capture loudness"),
+            Some(_) => check(
+                Some(true),
+                "ffmpeg",
+                "normalizes capture loudness and grabs frames",
+            ),
             None => check(
                 None,
                 "ffmpeg",
@@ -1898,6 +2064,12 @@ WantedBy=graphical-session.target
         assert_eq!(pos, ["keep", "fallback"]);
         assert_eq!(opt_value(&kv, "--kind").as_deref(), Some("decision"));
         assert_eq!(opt_value(&kv, "--at").as_deref(), Some("42.5"));
+
+        let frame_args = args(&["latest", "--at", "01:23", "--json"]);
+        let (fpos, fkv) = parse_opts("frame", &frame_args, false).unwrap();
+        assert_eq!(fpos, ["latest"]);
+        assert_eq!(opt_value(&fkv, "--at").as_deref(), Some("01:23"));
+        assert!(parse_opts("frame", &args(&["--bogus"]), false).is_err());
     }
 
     #[test]

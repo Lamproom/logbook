@@ -107,6 +107,9 @@ pub struct Screen {
     pub phase: ScreenPhase,
     /// The region, as slurp printed it.
     pub geometry: String,
+    /// Marks dropped while recording this capture.
+    #[serde(default, deserialize_with = "deserialize_marks")]
+    pub marks: Vec<Mark>,
     /// When the loudness pass began.
     #[serde(default)]
     pub processing_since: Option<f64>,

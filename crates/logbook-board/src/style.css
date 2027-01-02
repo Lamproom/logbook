@@ -69,6 +69,9 @@ button.flat-chip.icon { padding: 2px 7px; }
   border-radius: 6px;
   padding: 6px 8px;
 }
+.frame-picker {
+  margin-left: 26px;
+}
 .mark-line {
   font-size: 0.88em;
   color: @ba_fg;

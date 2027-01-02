@@ -300,8 +300,8 @@ pub fn chunks(dir: &Path) -> Vec<PathBuf> {
     v.into_iter().map(|(_, p)| p).collect()
 }
 
-pub fn read_marks(dir: &Path) -> Vec<Mark> {
-    let Ok(text) = std::fs::read_to_string(dir.join(MARKS)) else {
+fn parse_marks_file(path: &Path) -> Vec<Mark> {
+    let Ok(text) = std::fs::read_to_string(path) else {
         return vec![];
     };
     let mut json = serde_json::Deserializer::from_str(&text);
@@ -316,7 +316,7 @@ pub fn read_marks(dir: &Path) -> Vec<Mark> {
     v
 }
 
-pub fn write_marks(dir: &Path, marks: &[Mark]) -> std::io::Result<()> {
+fn write_marks_file(path: &Path, marks: &[Mark]) -> std::io::Result<()> {
     let normalized: Vec<Mark> = marks
         .iter()
         .enumerate()
@@ -333,7 +333,46 @@ pub fn write_marks(dir: &Path, marks: &[Mark]) -> std::io::Result<()> {
         })
         .collect();
     let body = serde_json::to_string_pretty(&normalized).unwrap_or_else(|_| "[]".into());
-    write_atomic(&dir.join(MARKS), &(body + "\n"))
+    write_atomic(path, &(body + "\n"))
+}
+
+pub fn read_marks(dir: &Path) -> Vec<Mark> {
+    parse_marks_file(&dir.join(MARKS))
+}
+
+pub fn write_marks(dir: &Path, marks: &[Mark]) -> std::io::Result<()> {
+    write_marks_file(&dir.join(MARKS), marks)
+}
+
+/// Sidecar marks file for a screen capture (`<stem>.marks.json`), keeping
+/// multiple captures in `screen.dir` from sharing one `marks.json`.
+pub fn screen_marks_path(video: &Path) -> PathBuf {
+    match video.file_stem() {
+        Some(stem) => {
+            let mut name = stem.to_os_string();
+            name.push(".marks.json");
+            video.with_file_name(name)
+        }
+        None => video.with_extension("marks.json"),
+    }
+}
+
+/// Reads marks for a screen capture from `<stem>.marks.json`, falling back to
+/// a sibling `marks.json` if present.
+pub fn read_screen_marks(video: &Path) -> Vec<Mark> {
+    let sidecar = screen_marks_path(video);
+    if sidecar.exists() {
+        return parse_marks_file(&sidecar);
+    }
+    let shared = video.with_file_name(MARKS);
+    if shared.exists() {
+        return parse_marks_file(&shared);
+    }
+    vec![]
+}
+
+pub fn write_screen_marks(video: &Path, marks: &[Mark]) -> std::io::Result<()> {
+    write_marks_file(&screen_marks_path(video), marks)
 }
 
 pub fn read_meta(dir: &Path) -> Option<MeetingMeta> {
@@ -702,15 +741,26 @@ fn probe_meeting(dir: &Path) -> Option<(Recording, Vec<(PathBuf, FileStamp)>)> {
     Some((rec, chunk_stamps))
 }
 
+fn screen_mark_stamps(path: &Path) -> [Option<FileStamp>; 2] {
+    [
+        file_stamp(&screen_marks_path(path)),
+        file_stamp(&path.with_file_name(MARKS)),
+    ]
+}
+
 fn screen_with_stamp(path: &Path, stamp: Option<FileStamp>) -> Option<Recording> {
     let name = path.file_name()?.to_str()?;
     let started = crate::time::unix(crate::time::parse_screen_name(name)?);
     let bytes = stamp.or_else(|| file_stamp(path))?.len;
+    let marks = read_screen_marks(path);
+    let noted_marks = marks.iter().filter(|m| m.is_noted()).count() as u32;
     Some(Recording {
         kind: Kind::Screen,
         path: path.display().to_string(),
         started,
         length: crate::media::read_mp4(path).unwrap_or(0.0),
+        marks: marks.len() as u32,
+        noted_marks,
         bytes,
         ..Default::default()
     })
@@ -730,6 +780,7 @@ struct MeetingCache {
 
 struct ScreenCache {
     stamp: FileStamp,
+    mark_stamps: [Option<FileStamp>; 2],
     rec: Option<Recording>,
 }
 
@@ -783,8 +834,9 @@ impl ScanCache {
 
     fn scan_screen(&mut self, path: &Path) -> Option<Recording> {
         let stamp = file_stamp(path)?;
+        let mark_stamps = screen_mark_stamps(path);
         if let Some(cached) = self.screens.get(path) {
-            if cached.stamp == stamp {
+            if cached.stamp == stamp && cached.mark_stamps == mark_stamps {
                 return cached.rec.clone();
             }
         }
@@ -797,6 +849,7 @@ impl ScanCache {
             path.to_path_buf(),
             ScreenCache {
                 stamp,
+                mark_stamps,
                 rec: rec.clone(),
             },
         );
@@ -1068,6 +1121,46 @@ mod tests {
         assert_eq!(after_screen[3].bytes, b"updated-mp4-bytes".len() as u64);
         assert_eq!(cache.probes, 7);
 
+        // Adding sidecar screen marks invalidates the screen entry.
+        write_screen_marks(
+            &s_old,
+            &[Mark {
+                id: Some("m1".into()),
+                at: 4.5,
+                created_at: None,
+                kind: MarkKind::Decision,
+                note: Some("Look here".into()),
+            }],
+        )
+        .unwrap();
+        let after_marks = cache.scan(&meetings, &screens, 10, &[]);
+        assert_eq!(after_marks[3].marks, 1);
+        assert_eq!(after_marks[3].noted_marks, 1);
+        assert_eq!(cache.probes, 8);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn screen_marks_prefer_sidecar_and_fall_back_to_marks_json() {
+        let root = dir("screen-marks");
+        let video = root.join("recording-20261231-120000.mp4");
+        std::fs::write(&video, b"mp4").unwrap();
+        assert_eq!(
+            screen_marks_path(&video),
+            root.join("recording-20261231-120000.marks.json")
+        );
+        assert!(read_screen_marks(&video).is_empty());
+
+        std::fs::write(root.join(MARKS), r#"[{"at": 9.0}]"#).unwrap();
+        let fallback = read_screen_marks(&video);
+        assert_eq!(fallback.len(), 1);
+        assert_eq!(fallback[0].at, 9.0);
+
+        write_screen_marks(&video, &[Mark::bare(3.0), Mark::bare(1.0)]).unwrap();
+        let sidecar = read_screen_marks(&video);
+        assert_eq!(sidecar.len(), 2);
+        assert_eq!((sidecar[0].at, sidecar[1].at), (1.0, 3.0));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

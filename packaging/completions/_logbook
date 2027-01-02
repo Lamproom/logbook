@@ -10,6 +10,7 @@ _logbook() {
         'start:start a recording'
         'stop:stop one recording, or everything'
         'mark:mark this moment of the meeting'
+        'frame:grab a frame from a screen capture to Lineside'
         'greenroom:check your camera, mic and lights before a call'
         'dictate:dictate with the configured backend'
         'queue:queue a meeting for a transcript'
@@ -58,6 +59,10 @@ _logbook() {
             ;;
         mark)
             compadd -- --kind --at --prompt --center
+            ;;
+        frame)
+            compadd -- --at --json latest
+            _files
             ;;
         greenroom)
             compadd -- --meeting --join-url --device
