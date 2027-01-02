@@ -1518,10 +1518,7 @@ fn doctor(json: bool) -> Result<i32> {
         }
     }
     if LINUX {
-        match paths::which("pw-record") {
-            Some(_) => check(Some(true), "pw-record", "records meetings"),
-            None => check(Some(false), "pw-record", "not found; it records meetings"),
-        }
+        check(Some(true), "meeting capture", "native PipeWire stream");
         match crate::screen::resolve(&cfg) {
             Ok(b) => check(Some(true), "screen recorder", b.name()),
             Err(e) => check(Some(false), "screen recorder", &format!("{e:#}")),

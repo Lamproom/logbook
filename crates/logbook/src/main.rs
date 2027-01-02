@@ -31,6 +31,8 @@ mod paste;
 mod proc;
 #[cfg(target_os = "linux")]
 mod pw;
+#[cfg(target_os = "linux")]
+mod pwcap;
 mod queue;
 mod screen;
 mod stt;

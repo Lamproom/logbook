@@ -11,10 +11,16 @@ use pw::types::ObjectType;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap};
 use std::rc::Rc;
-use std::sync::Mutex;
+use std::sync::{Mutex, Once};
 use std::time::Duration;
 
+static PW_INIT: Once = Once::new();
 static DEFAULT_SINK: Mutex<Option<String>> = Mutex::new(None);
+
+/// Initializes libpipewire once per process across watch and capture threads.
+pub fn init() {
+    PW_INIT.call_once(pw::init);
+}
 
 /// Returns the default PipeWire audio sink name learned from the `default`
 /// metadata global, if any.
@@ -384,7 +390,7 @@ fn session(send: &Rc<dyn Fn(Option<Graph>)>) -> Result<(), pw::Error> {
 /// Follows PipeWire forever on the calling thread, reconnecting after it
 /// restarts.
 pub fn watch(send: impl Fn(Option<Graph>) + 'static) {
-    pw::init();
+    init();
     let send: Rc<dyn Fn(Option<Graph>)> = Rc::new(send);
     let mut wait = Duration::from_secs(2);
     loop {

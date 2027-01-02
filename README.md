@@ -159,7 +159,9 @@ logbook setup --systemd   # the Switchyard task and a user service
 logbook doctor
 ```
 
-`pw-record` ships with PipeWire. [swaync](https://github.com/ErikReider/SwayNotificationCenter) is optional.
+Meeting and dictation audio capture natively through PipeWire on Linux (no
+`pw-record` needed for recording; the green room's mic level meter still uses
+`pw-record`). [swaync](https://github.com/ErikReider/SwayNotificationCenter) is optional.
 
 Screen captures use `gpu-screen-recorder` (default on Linux when installed),
 `wf-recorder`, or `ffmpeg`, with region selection via `lineside` or `slurp`

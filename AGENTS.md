@@ -18,7 +18,8 @@ for whatever you change.
   GTK.
 - `logbook`: the daemon (`daemon.rs`), the transcript queue's rules
   (`queue.rs`, no processes), child ownership (`proc.rs`), meeting
-  capture behind a `Recorder` (`capture.rs`: pw-record on Linux, cpal in
+  capture behind a `Recorder` (`capture.rs`: native PipeWire stream in
+  `pwcap.rs` on Linux, `LOGBOOK_CAPTURE_CMD` override for tests, cpal in
   `native.rs` on Windows and macOS), who has the mic (`micwatch.rs`: the
   PipeWire thread in `pw.rs`, `winmic.rs`, `macmic.rs`), the voxtype
   watches on its state and history (`voxwatch.rs`) and the watch on the
@@ -60,7 +61,7 @@ Never test recording against the real microphone, on any platform: the
 cpal recorder's tests write made-up samples and open no device. WirePlumber here ignores
 `pw-record --target` for a virtual source and links the default mic anyway.
 Put fake `pw-record`, `wf-recorder`, `slurp`, `lineside` and `ffmpeg` scripts first on
-`PATH` instead: a `pw-record` that appends silence to a WAV and exits 0 on
+`PATH` and set `LOGBOOK_CAPTURE_CMD=pw-record` instead: a `pw-record` that appends silence to a WAV and exits 0 on
 SIGINT exercises chunking, marks, stop and crash recovery. Set
 `transcribe.command` to a script that prints text and `wrap = []`.
 

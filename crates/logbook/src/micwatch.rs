@@ -56,7 +56,8 @@ pub fn default_sink() -> Option<String> {
     None
 }
 
-/// The apps holding a microphone. `ours` are Logbook's recorders' pids;
+/// The apps holding a microphone. `ours` are Logbook's recorders' pids
+/// (including this daemon process, which hosts native PipeWire capture);
 /// `dictating` is whether voxtype says it listens or types.
 #[cfg(target_os = "linux")]
 pub fn users(
@@ -65,11 +66,13 @@ pub fn users(
     dictating: bool,
     ignored: impl Fn(&str, &str) -> bool,
 ) -> Vec<MicUser> {
+    let mut ours = ours.to_vec();
+    ours.push(std::process::id());
     logbook_core::mic::users(
         &seen.nodes,
         &seen.links,
         &seen.client_pids,
-        ours,
+        &ours,
         dictating,
         ignored,
     )
@@ -86,4 +89,52 @@ pub fn users(
     let mut ours = ours.to_vec();
     ours.push(std::process::id());
     logbook_core::mic::holders(seen, &ours, ignored)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+    use logbook_core::mic::{Link, Node};
+    use logbook_core::model::Snapshot;
+    use std::collections::{BTreeMap, HashMap};
+
+    #[test]
+    fn in_process_capture_stream_counts_as_ours() {
+        let mut nodes = BTreeMap::new();
+        nodes.insert(
+            1,
+            Node::from_props([
+                ("media.class", "Audio/Source"),
+                ("node.name", "mic"),
+                ("node.description", "Desk Mic"),
+            ]),
+        );
+        nodes.insert(
+            2,
+            Node::from_props([
+                ("media.class", "Stream/Input/Audio"),
+                ("node.name", "logbook-capture"),
+                ("application.name", "Logbook"),
+                ("client.id", "42"),
+            ]),
+        );
+        let seen = Seen {
+            nodes,
+            links: vec![Link {
+                output: 1,
+                input: 2,
+            }],
+            client_pids: HashMap::from([(42, std::process::id())]),
+            default_sink: None,
+        };
+        let list = users(&seen, &[], false, |_, _| false);
+        assert_eq!(list.len(), 1);
+        assert!(list[0].ours);
+        let snap = Snapshot {
+            mic: list,
+            mic_known: true,
+            ..Default::default()
+        };
+        assert_eq!(snap.others().count(), 0);
+    }
 }

@@ -13,7 +13,7 @@ namespace = "waybar"  # layer-shell namespace of the bar
 [meeting]
 dir = "~/Audio/meetings"
 chunk = 900           # seconds per chunk (10 to 86400)
-source = ""           # pw-record --target; empty is the default input
+source = ""           # PipeWire target.object; empty is the default input
 dnd = true            # Telegraph's or swaync's do not disturb
 transcribe = true     # queue a transcript on stop
 

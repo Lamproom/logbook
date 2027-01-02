@@ -208,6 +208,7 @@ impl Rig {
             .env("LOGBOOK_VOXTYPE_DIR", r.join("vox"))
             .env("SWITCHYARD_RUNTIME_DIR", r.join("yard"))
             .env("TIMETABLE_RUNTIME_DIR", r.join("tt"))
+            .env("LOGBOOK_CAPTURE_CMD", "pw-record")
             .env("PIPEWIRE_REMOTE", "/nonexistent/pipewire")
             .stdin(Stdio::null());
         c
@@ -1390,12 +1391,7 @@ fn doctor_passes_without_legacy_tools() {
     let r = Rig::new("dnd = false");
     let min_bin = r.root.join("min-bin");
     std::fs::create_dir_all(&min_bin).unwrap();
-    for tool in [
-        "pw-record",
-        "gpu-screen-recorder",
-        "lineside",
-        "whisper-cli",
-    ] {
+    for tool in ["gpu-screen-recorder", "lineside", "whisper-cli"] {
         script(&min_bin.join(tool), "#!/bin/sh\nexit 0\n");
     }
     let model = r.root.join("model.bin");
@@ -1890,4 +1886,41 @@ echo '{"id":42,"source":"test"}'
         .filter(|e| e.file_name().to_string_lossy().starts_with("frame-"))
         .collect();
     assert!(leftover.is_empty(), "{leftover:?}");
+}
+
+#[test]
+fn native_pipewire_capture_is_default_without_pw_record() {
+    let mut r = Rig::new("dnd = false");
+    let _ = std::fs::remove_file(r.root.join("bin/pw-record"));
+    let log = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r.root.join("daemon.log"))
+        .unwrap();
+    let mut c = r.command(&["daemon"]);
+    c.env_remove("LOGBOOK_CAPTURE_CMD")
+        .stdout(Stdio::null())
+        .stderr(log);
+    r.start(c);
+    let reply = r.cmd("start", "meeting");
+    assert_eq!(reply["ok"], false, "{reply}");
+    let err = reply["error"].as_str().unwrap_or("");
+    assert!(
+        err.to_lowercase().contains("pipewire"),
+        "expected PipeWire error, got: {err}"
+    );
+    assert!(
+        !err.contains("pw-record"),
+        "unexpected pw-record ref: {err}"
+    );
+    let meetings = r.root.join("meetings");
+    let entries: Vec<_> = std::fs::read_dir(&meetings)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "failed start should leave no meeting folder: {entries:?}"
+    );
 }

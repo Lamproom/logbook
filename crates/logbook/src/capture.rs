@@ -1,10 +1,10 @@
-//! Meeting audio: one recorder per chunk file, 16 kHz mono 16-bit WAV.
+//! Meeting and dictation audio: one recorder per chunk file, 16 kHz mono
+//! 16-bit WAV.
 //!
-//! Linux records with `pw-record`, a child in its own process group (see
-//! `proc`). Windows and macOS have no such tool, so the daemon records
-//! there itself (see `native`). Either way a recorder starts only from an
-//! explicit start, a meeting or the next chunk of one, and writes only to the
-//! file it was given.
+//! Linux records natively through a PipeWire stream (`pwcap`), unless
+//! `LOGBOOK_CAPTURE_CMD` overrides it for isolated tests. Windows and macOS
+//! record in-process through cpal (`native`). Either way a recorder starts
+//! only from an explicit start and writes only to the file it was given.
 
 use anyhow::Result;
 use std::path::Path;
@@ -18,7 +18,7 @@ pub trait Recorder: Send {
     fn ended(&mut self) -> Option<String>;
     /// Stops it and waits until the chunk file is complete.
     fn stop(&mut self);
-    /// What to call it in a problem: `pw-record`.
+    /// What to call it in a problem.
     fn name(&self) -> &'static str;
 }
 
@@ -27,7 +27,10 @@ pub trait Recorder: Send {
 /// with the state locked.
 #[cfg(target_os = "linux")]
 pub fn start(source: &str, path: &Path) -> Result<Box<dyn Recorder>> {
-    pipewire::start(source, path)
+    if let Some(cmd) = std::env::var_os("LOGBOOK_CAPTURE_CMD").filter(|v| !v.is_empty()) {
+        return cmd_capture::start(&cmd, source, path);
+    }
+    crate::pwcap::start(source, path)
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -36,17 +39,18 @@ pub fn start(source: &str, path: &Path) -> Result<Box<dyn Recorder>> {
 }
 
 #[cfg(target_os = "linux")]
-mod pipewire {
+mod cmd_capture {
     use super::Recorder;
     use crate::proc::{self, Owned, Sig};
     use anyhow::Result;
+    use std::ffi::OsStr;
     use std::path::Path;
     use std::process::{Command, Stdio};
     use std::time::Duration;
 
-    struct PwRecord(Owned);
+    struct CmdRecorder(Owned);
 
-    impl Recorder for PwRecord {
+    impl Recorder for CmdRecorder {
         fn pid(&self) -> Option<i32> {
             Some(self.0.pid())
         }
@@ -60,12 +64,12 @@ mod pipewire {
         }
 
         fn name(&self) -> &'static str {
-            "pw-record"
+            "capture recorder"
         }
     }
 
-    pub fn start(source: &str, path: &Path) -> Result<Box<dyn Recorder>> {
-        let mut cmd = Command::new("pw-record");
+    pub fn start(program: &OsStr, source: &str, path: &Path) -> Result<Box<dyn Recorder>> {
+        let mut cmd = Command::new(program);
         cmd.args(["--rate", "16000", "--channels", "1", "--format", "s16"]);
         if !source.trim().is_empty() {
             cmd.args(["--target", source.trim()]);
@@ -74,6 +78,6 @@ mod pipewire {
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        Ok(Box::new(PwRecord(proc::spawn(cmd, Sig::Int)?)))
+        Ok(Box::new(CmdRecorder(proc::spawn(cmd, Sig::Int)?)))
     }
 }
